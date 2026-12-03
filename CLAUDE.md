@@ -48,6 +48,17 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   counterparty suggestions. Rules and sums in `app/services/money.py`; "today"
   is Belgrade's (`app/core/clock.py`). Model and decisions:
   `../studio3tacke/docs/domain.md`.
+- **invoices** — a read-only mirror of Milica's Fakturify invoices
+  (`/invoices/*`, `/integrations/fakturify/status`): `POST /invoices/sync`
+  upserts by Fakturify's id, the list filters by year/month/status/q/linked,
+  the PDF is streamed through (never stored), `PATCH` links an invoice to the
+  Money income line it covers (`money_entry_id`, SET NULL), `/matches`
+  suggests that line, `/links?month=` feeds the Money ledger's icon. The
+  Fakturify client (`app/services/fakturify.py`) is **GET-only and scoped to
+  her one account** — an allow-list checked before the call and again as an
+  httpx request hook; keep it that way (tests in `tests/test_fakturify.py`).
+  No `FAKTURIFY_*` settings → the sync and PDF answer 501, the page says
+  "not connected".
 
 Every module is defined from Milica's documents first
 (`../studio3tacke/docs/vision.md`, `domain.md`).
