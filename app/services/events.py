@@ -268,6 +268,16 @@ async def update(
     ref = {k: updates.pop(k) for k in ORDERER_FIELDS if k in updates}
     booking_updates = {k: updates.pop(k) for k in BOOKING_FIELDS if k in updates}
     booking = await main_booking(db, found)
+    # Its income lines follow a change of "needs invoice" (set, or by who
+    # orders it) — not every edit: the edit sheet always sends it, and a line
+    # she set apart in Money keeps its own
+    invoice_before = (
+        studio_service.invoice_needed(
+            booking, await client_service.get_client(db, booking.client_id)
+        )
+        if booking is not None
+        else None
+    )
     if ref.get("client_id") or ref.get("name"):
         if booking is None:
             # An event made as a bare session: whoever orders it now books it
@@ -294,16 +304,18 @@ async def update(
             booking.discount_amount = booking.discount_percent = None
     if "needs_invoice" in updates:
         booking.needs_invoice = updates.pop("needs_invoice")
+    if invoice_before is not None:
         payer = await client_service.get_client(db, booking.client_id)
         needed = studio_service.invoice_needed(booking, payer)
-        for line in (
-            await db.execute(
-                select(MoneyEntry).where(
-                    MoneyEntry.booking_id == booking.id, MoneyEntry.kind == EntryKind.INCOME
+        if needed != invoice_before:
+            for line in (
+                await db.execute(
+                    select(MoneyEntry).where(
+                        MoneyEntry.booking_id == booking.id, MoneyEntry.kind == EntryKind.INCOME
+                    )
                 )
-            )
-        ).scalars():
-            line.needs_invoice = needed
+            ).scalars():
+                line.needs_invoice = needed
     if "settled" in updates:
         booking.marked_paid = bool(updates.pop("settled"))
 

@@ -250,6 +250,60 @@ async def test_the_price_per_person_or_one_sum_and_who_orders_it(client, headers
     assert [m["name"] for m in renamed["event"]["session"]["team"]] == ["Stefan"]
 
 
+async def test_an_edit_leaves_a_line_set_apart_in_money(client, headers):
+    """The edit sheet sends "needs invoice" every time: the lines follow a
+    change of it, not every save — a line she set apart in Money stays."""
+    result = await new_event(
+        client,
+        headers,
+        event_type="team_building",
+        starts_at="2026-12-21T10:00:00",
+        name="Firm",
+        kind="company",
+        adults=10,
+        adult_price=3000,
+        advance={"amount": 10000},
+    )
+    event_id = result["event"]["session"]["id"]
+    cash = await call(
+        client,
+        headers,
+        "POST",
+        "/studio/payments",
+        201,
+        booking_id=result["event"]["booking"]["id"],
+        amount=5000,
+    )
+    cash_id = cash["entry"]["id"]
+    # Paid in cash, no invoice for this one
+    await call(client, headers, "PATCH", f"/money/entries/{cash_id}", needs_invoice=False)
+
+    await edit(client, headers, event_id, needs_invoice=True, note="Lunch at one")
+    assert (await call(client, headers, "GET", f"/money/entries/{cash_id}"))[
+        "needs_invoice"
+    ] is False
+    advance = result["entry"]["id"]
+    assert (await call(client, headers, "GET", f"/money/entries/{advance}"))[
+        "needs_invoice"
+    ] is True
+
+    # A person ordered it after all (nothing set on the event): the lines follow
+    person = await new_event(
+        client,
+        headers,
+        event_type="other",
+        name="Wrong Firm",
+        kind="company",
+        adults=4,
+        total=8000,
+        advance={"amount": 2000},
+    )
+    line = person["entry"]["id"]
+    assert (await call(client, headers, "GET", f"/money/entries/{line}"))["needs_invoice"] is True
+    await edit(client, headers, person["event"]["session"]["id"], name="Ana", kind="person")
+    assert (await call(client, headers, "GET", f"/money/entries/{line}"))["needs_invoice"] is False
+
+
 async def test_cancel_open_again_and_delete(client, headers):
     kept = await new_event(
         client,
