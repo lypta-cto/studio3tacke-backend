@@ -13,7 +13,11 @@ from app.services import auth as auth_service
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
-SessionDep = Annotated[AsyncSession, Depends(get_session)]
+# scope="function": the commit (and the count recount before it) runs before
+# the response is sent — the default "request" scope commits after it, so a
+# client could read stale counts right after a write, or get a 2xx for a
+# commit that then failed.
+SessionDep = Annotated[AsyncSession, Depends(get_session, scope="function")]
 
 CREDENTIALS_ERROR = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,

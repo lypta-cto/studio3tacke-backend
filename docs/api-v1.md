@@ -204,6 +204,12 @@ file. Everything below it is already updated.
   still `booked`; the total grows by the price per member. 409 when already
   on it; 422 when the block is not active.
 
+**Every write**
+
+- A write is committed (and the counts worked out again) **before** its
+  response is sent: a read right after it sees it. It used to commit after
+  the response.
+
 **Clients**
 
 - `stats.regular`: 3 or more distinct visits, where all the classes of a

@@ -856,3 +856,13 @@ async def test_a_course_block_is_one_visit_toward_regular(client, headers):
         )
     [tara] = await get(client, headers, "/studio/clients", q="Tara")
     assert (tara["stats"]["visits"], tara["stats"]["regular"]) == (6, True)
+
+
+def test_session_commits_before_the_response():
+    """The session's dependency closes (recount + commit) before the response
+    is sent, so a read right after a write sees it."""
+    from typing import get_args
+
+    from app.api.deps import SessionDep
+
+    assert get_args(SessionDep)[1].scope == "function"

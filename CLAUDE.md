@@ -66,7 +66,8 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   `BEFORE_COMMIT` (`app/core/database.py`, `finish()`) rewrites their
   counts' expected / difference / line before the commit — a new route
   needs nothing, but code that commits by hand must `await finish(db)`
-  first. A count's line is locked (only category, note, counterparty).
+  first. `SessionDep` is `scope="function"` so the commit runs before the
+  response is sent. A count's line is locked (only category, note, counterparty).
   Bank and "other" accounts hold only their currency (a card charge in EUR:
   `original_amount` / `original_currency`). Rules and sums in
   `app/services/money.py`; "today" is Belgrade's (`app/core/clock.py`).
