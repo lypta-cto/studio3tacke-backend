@@ -866,3 +866,28 @@ def test_session_commits_before_the_response():
     from app.api.deps import SessionDep
 
     assert get_args(SessionDep)[1].scope == "function"
+
+
+async def test_a_count_made_today_leaves_later_lines_of_today_out_of_its_difference(
+    client, headers
+):
+    """She counts the jar at noon, then takes a workshop payment in cash: the
+    payment is after the counting — it moves the balance, not the count."""
+    jar, categories = await _jar_with_a_payment(client, headers)
+    today = clock.today().isoformat()
+    before = await count(client, headers, jar, 8000, today)
+    later = await entry(
+        client,
+        headers,
+        kind="income",
+        amount=3000,
+        account_id=jar,
+        category_id=categories["Workshop"]["id"],
+        date=today,
+    )
+    assert later
+    days = await counts_by_day(client, headers, jar)
+    expected, counted, difference = days[today]
+    assert counted == 8000 and difference == before["difference"]
+    balance = await get(client, headers, "/money/balance", date=today)
+    assert next(a for a in balance["accounts"] if a["account_id"] == jar)["balance"] == 11000

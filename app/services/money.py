@@ -25,6 +25,7 @@ from sqlalchemy import case, event, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, attributes
 
+from app.core.clock import LOCAL_TZ
 from app.core.database import BEFORE_COMMIT
 from app.models.money import (
     AccountKind,
@@ -1301,9 +1302,30 @@ def _signed(kind: EntryKind, amount: Decimal, account_id, to_account_id, mine) -
     return amount if kind == EntryKind.INCOME else -amount
 
 
+def _count_cutoff(count: MoneyCount) -> dt.datetime | None:
+    """A count typed on the day it is about is the jar *at that moment*: lines
+    of that day entered after it happened after the counting, so they move the
+    balance, not the difference. A count typed later for an earlier day is the
+    jar at the end of that day (None: the whole day counts)."""
+    created = count.created_at
+    if created is None:
+        return None
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=dt.UTC)
+    return created if created.astimezone(LOCAL_TZ).date() == count.date else None
+
+
+def _before(created: dt.datetime | None, cutoff: dt.datetime) -> bool:
+    if created is None:
+        return True
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=dt.UTC)
+    return created < cutoff
+
+
 async def recount(session: AsyncSession, account_id: uuid.UUID) -> None:
     """Every count of the account, oldest first: expected = the opening
-    balance + every line up to the end of its day (count lines left out) +
+    balance + every line up to its moment (`_count_cutoff`; count lines left out) +
     the differences of the counts before it; the difference is counted −
     expected, and its line is written, changed or removed to match."""
     account = await session.get(MoneyAccount, account_id)
@@ -1342,6 +1364,7 @@ async def recount(session: AsyncSession, account_id: uuid.UUID) -> None:
                         MoneyEntry.amount,
                         MoneyEntry.account_id,
                         MoneyEntry.to_account_id,
+                        MoneyEntry.created_at,
                     ).where(
                         MoneyEntry.currency == currency,
                         MoneyEntry.count_id.is_(None),
@@ -1354,12 +1377,18 @@ async def recount(session: AsyncSession, account_id: uuid.UUID) -> None:
                 ),
                 key=lambda row: row[0],
             )
-            position, raw, earlier = 0, ZERO, ZERO
+            earlier = ZERO
             for count in mine:
-                while position < len(rows) and rows[position][0] <= count.date:
-                    day, kind, amount, source, target = rows[position]
-                    raw += _signed(EntryKind(kind), Decimal(amount), source, target, account_id)
-                    position += 1
+                cutoff = _count_cutoff(count)
+                raw = sum(
+                    (
+                        _signed(EntryKind(kind), Decimal(amount), source, target, account_id)
+                        for day, kind, amount, source, target, created in rows
+                        if day < count.date
+                        or (day == count.date and (cutoff is None or _before(created, cutoff)))
+                    ),
+                    ZERO,
+                )
                 opening = (
                     account.opening_balance
                     if currency == account.currency and account.opening_date <= count.date
