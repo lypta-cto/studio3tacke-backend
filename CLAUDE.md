@@ -48,6 +48,16 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   counterparty suggestions. Rules and sums in `app/services/money.py`; "today"
   is Belgrade's (`app/core/clock.py`). Model and decisions:
   `../studio3tacke/docs/domain.md`.
+- **studio** — programs, sessions and who comes (`/studio/*`): programs
+  (workshop / course, the price, places and length sessions start from),
+  sessions (`studio_sessions`, model `ClassSession`; stored in UTC, sent and
+  read on Belgrade's clock; `sessions/series` makes a course's weeks at
+  once), participants (profiles, never accounts; visits, last visit and
+  "regular" worked out from bookings, never stored), bookings (status, price,
+  paid). Marking a booking paid writes an income line in Money (Workshop or
+  Course, the cash jar) and links it; unmarking deletes that line. Over
+  capacity warns, never blocks. Rules and stats in `app/services/studio.py`
+  (the database session is `db` there: "session" is a class session).
 
 Every module is defined from Milica's documents first
 (`../studio3tacke/docs/vision.md`, `domain.md`).
