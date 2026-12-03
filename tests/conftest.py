@@ -12,6 +12,7 @@ os.environ.setdefault("ENVIRONMENT", "local")
 os.environ.setdefault("SIGNUP_OPEN", "true")
 
 from httpx import ASGITransport, AsyncClient  # noqa: E402
+from sqlalchemy import event  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncSession,
     async_sessionmaker,
@@ -29,6 +30,14 @@ TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 @pytest.fixture
 async def engine():
     engine = create_async_engine(TEST_DATABASE_URL, connect_args={"check_same_thread": False})
+
+    # SQLite ignores foreign keys (RESTRICT, CASCADE) unless this is switched
+    # on per connection. Postgres enforces them, so the suite should too.
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enforce_foreign_keys(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)

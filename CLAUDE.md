@@ -41,9 +41,16 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   `viewer < member < admin < owner` (`Role.can`); the frontend `can(role)`
   helper mirrors it — keep the two in step.
 - **workspace** — workspace branding/rename served to the frontend shell.
+- **money** — the studio's cash book (`/money/*`): accounts (Cash jar, Bank
+  account — seeded on first read), categories (seeded in English), entries
+  (income / expense / transfer between accounts), the month's balances per
+  account and currency, income and expenses by category, the year by month,
+  counterparty suggestions. Rules and sums in `app/services/money.py`; "today"
+  is Belgrade's (`app/core/clock.py`). Model and decisions:
+  `../studio3tacke/docs/domain.md`.
 
-Nothing else exists yet: the domain is defined with the owner first
-(`../studio3tacke/docs/vision.md`).
+Every module is defined from Milica's documents first
+(`../studio3tacke/docs/vision.md`, `domain.md`).
 
 ## Who may get in
 
@@ -61,8 +68,12 @@ This is a private workspace, and two doors are deliberately shut:
 
 - Every user-visible string in English.
 - Never `git push` unless explicitly asked; run `pytest` and `ruff check` first.
-- New routers follow the users router pattern; new user-owned tables use
-  `ondelete="CASCADE"` on `user_id`.
+- New routers follow the users router pattern (`money.py` is the domain-sized
+  example): reads need a session, writes `MemberOnly`, deleting what others
+  hang off `AdminOnly` (`app/api/deps.py`). New user-owned tables use
+  `ondelete="CASCADE"` on `user_id`; workspace-wide rows have no owner column.
+- Money is `Numeric(12, 2)` in the database and a float on the wire; sums are
+  per currency, never converted (`app/schemas/common.py`).
 - Product docs (vision, architecture, style, deploy runbook, changelog) live in
   the frontend repo's `docs/` — update the changelog there when work lands.
 

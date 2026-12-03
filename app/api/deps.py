@@ -65,3 +65,8 @@ def require_role(minimum: Role):
 
 
 AdminUser = Annotated[User, Depends(require_role(Role.ADMIN))]
+
+# For a route's `dependencies=[...]`: writing needs `member` or up, deleting
+# the things others hang off (an account, a category, a user) `admin`.
+MemberOnly = Depends(require_role(Role.MEMBER))
+AdminOnly = Depends(require_role(Role.ADMIN))
