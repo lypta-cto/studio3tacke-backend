@@ -143,6 +143,11 @@ class MoneyEntry(UUIDMixin, TimestampMixin, Base):
 
     amount: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
     currency: Mapped[str] = mapped_column(String(3), default="RSD", nullable=False)
+    # A card charge in another currency ("-40e reklame" on the bank account):
+    # `amount` is what left the account, in its currency; this is what the
+    # charge was in. Shown, never summed.
+    original_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    original_currency: Mapped[str | None] = mapped_column(String(3))
 
     # RESTRICT: an account with history cannot vanish — archive it instead
     account_id: Mapped[uuid.UUID] = mapped_column(
@@ -196,7 +201,8 @@ class MoneyEntry(UUIDMixin, TimestampMixin, Base):
     session_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("studio_sessions.id", ondelete="SET NULL"), index=True
     )
-    # The count this line is the difference of (an adjustment)
+    # The count this line is the difference of (an adjustment). Such a line
+    # moves the balance but is not income or expense: it corrects history.
     count_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("money_counts.id", ondelete="CASCADE"), index=True
     )
@@ -208,10 +214,12 @@ class MoneyEntry(UUIDMixin, TimestampMixin, Base):
 
 
 class MoneyCount(UUIDMixin, TimestampMixin, Base):
-    """She counted an account on a day: "5.4. izbrojano 74000". `expected`
-    is what the book said at the end of that day, before the count; the
-    difference (counted − expected) is written as an adjustment line
-    (`money_entries.count_id`) she can explain later."""
+    """She counted an account on a day: "5.4. izbrojano 74000" — the balance
+    was that at the end of the day. `expected` is what the book said then
+    (every line up to that day, earlier counts included); the difference
+    (counted − expected) is the adjustment line (`money_entries.count_id`).
+    Both are worked out again whenever an earlier line or count changes
+    (`app/services/money.py:recount`), whatever order they were typed in."""
 
     __tablename__ = "money_counts"
 

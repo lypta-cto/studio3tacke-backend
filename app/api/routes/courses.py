@@ -15,7 +15,13 @@ from app.api.deps import CurrentUser, MemberOnly, SessionDep, get_current_user
 from app.models.sales import Voucher
 from app.models.studio import Booking, BookingStatus, Enrollment, EnrollmentStatus
 from app.schemas.auth import MessageResponse
-from app.schemas.studio import ClassIn, EnrollmentCreate, EnrollmentResult, EnrollmentUpdate
+from app.schemas.studio import (
+    ClassIn,
+    EnrollmentCreate,
+    EnrollmentResult,
+    EnrollmentUpdate,
+    MembersIn,
+)
 from app.services import enrollments as service
 from app.services import payments
 from app.services import studio as studio_service
@@ -115,6 +121,11 @@ async def update_enrollment(
         block.discount_percent = None
     if updates.get("discount_percent") is not None:
         block.discount_amount = None
+    if (
+        updates.get("status") == EnrollmentStatus.CANCELLED
+        and block.status != EnrollmentStatus.CANCELLED
+    ):
+        await service.cancel_block(db, block)
     for field, value in updates.items():
         setattr(block, field, value)
     service.recompute(block, len(await service.member_ids(db, block.id)), given_total)
@@ -140,6 +151,22 @@ async def delete_enrollment(enrollment_id: uuid.UUID, db: SessionDep) -> Message
         raise studio_service.conflict("Classes of this block happened — set it cancelled instead")
     await db.delete(block)
     return MessageResponse(message="Course block deleted")
+
+
+@router.post(
+    "/{enrollment_id}/members",
+    response_model=EnrollmentResult,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[MemberOnly],
+)
+async def add_members(
+    enrollment_id: uuid.UUID, payload: MembersIn, db: SessionDep
+) -> EnrollmentResult:
+    """Someone joins the block: booked on its classes still ahead (or the
+    sessions named); the total grows by the price per member."""
+    block = await service.get_enrollment(db, enrollment_id)
+    await service.add_members(db, block, payload)
+    return EnrollmentResult(enrollment=await service.enrollment_read(db, block))
 
 
 @router.post(

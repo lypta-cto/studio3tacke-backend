@@ -146,10 +146,10 @@ class ClassSession(UUIDMixin, TimestampMixin, Base):
     # Shown instead of the program's name when set: "Lena's 7th birthday"
     title: Mapped[str | None] = mapped_column(String(160))
 
-    starts_at: Mapped[dt.datetime] = mapped_column(
-        DateTime(timezone=True), index=True, nullable=False
-    )
-    ends_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Null: the date is to be set — a birthday booked before the day is
+    # agreed. Listed under "to schedule"; setting it later is an edit.
+    starts_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    ends_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     # Where it was first planned, once it was moved with people on it:
     # "moved from 12 Oct to 9 Nov"
     rescheduled_from: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))

@@ -101,14 +101,15 @@ class EntryBrief(BaseModel):
         return float(value)
 
 
-PaymentStatus = Literal["unpaid", "partly_paid", "paid", "in_block"]
+PaymentStatus = Literal["unpaid", "partly_paid", "paid", "no_price"]
 
 
 class PaymentState(BaseModel):
     """What is owed and what came in. `paid` is net of refunds; `vouchers` is
     what redeemed vouchers cover (no new money); `due` = total − paid −
-    vouchers (below zero: overpaid). `in_block`: a class paid by its course
-    block."""
+    vouchers (below zero: overpaid; 0 when marked paid; null with no price).
+    `no_price`: nothing agreed yet, whatever came in. A class of a course
+    block carries its block's state."""
 
     total: float | None
     paid: float
@@ -266,7 +267,7 @@ class Visit(BaseModel):
 
     booking_id: uuid.UUID
     session_id: uuid.UUID
-    starts_at: dt.datetime
+    starts_at: dt.datetime | None  # null: date to be set
     program_id: uuid.UUID
     program_name: str
     program_kind: ProgramKind
@@ -416,17 +417,18 @@ class SessionFields(BaseModel):
 
 class SessionCreate(SessionFields):
     """A missing end is the start plus `duration_minutes`, or the program's
-    length."""
+    length. No `starts_at`: the date is to be set (not for a course)."""
 
     program_id: uuid.UUID
-    starts_at: dt.datetime
     duration_minutes: int | None = Field(default=None, ge=5, le=24 * 60)
 
 
 class SessionUpdate(SessionFields):
     """A PATCH changes only what it names. Moving the start without an end
     moves the end with it, keeping the length. Moving a session with people
-    on it keeps where it was first planned (`rescheduled_from`)."""
+    on it keeps where it was first planned (`rescheduled_from`). Setting the
+    date of one still to schedule is the same edit; `starts_at: null` puts
+    it back to "date to be set". `status: cancelled` cancels its bookings."""
 
 
 class SeriesCreate(BaseModel):
@@ -467,8 +469,9 @@ class SessionRead(BaseModel):
     program_id: uuid.UUID
     program: ProgramBrief
     title: str | None
-    starts_at: dt.datetime
-    ends_at: dt.datetime
+    # Null: the date is to be set ("to schedule")
+    starts_at: dt.datetime | None
+    ends_at: dt.datetime | None
     # Where it was first planned, when it was moved with people on it
     rescheduled_from: dt.datetime | None
     # As set on the session (null: the program's) and as it applies
@@ -508,6 +511,8 @@ class Overview(BaseModel):
     taken: int
     capacity: int
     unpaid: int
+    # Sessions whose date is still to be set (not cancelled), oldest first
+    to_schedule: list[SessionRead] = []
 
 
 # --- Bookings ---------------------------------------------------------------
@@ -595,9 +600,10 @@ class BookingUpdate(BaseModel):
 
 
 class BookingPay(BaseModel):
-    """The first version's "mark paid": the amount is what is due, the
-    account the cash jar, the date the session's day. `record=False` marks it
-    paid without a Money line (settled outside the book)."""
+    """The first version's "mark paid", kept as a thin alias of
+    `POST /studio/payments`: the amount is what is due, the account the cash
+    jar, the date today. `record=False` marks it paid without a Money line
+    (settled outside the book)."""
 
     amount: Money | None = None
     account_id: uuid.UUID | None = None
@@ -678,6 +684,9 @@ class SessionDetail(SessionRead):
     bookings: list[BookingRead] = []
     money: list[SessionMoney] = []
     costs: list[EntryBrief] = []
+    # After a change: worth telling her (bookings holding money on a session
+    # just cancelled)
+    warning: str | None = None
 
 
 class BulkResult(BaseModel):
@@ -721,6 +730,15 @@ class EnrollmentUpdate(BaseModel):
     starts_on: dt.date | None = None
     status: EnrollmentStatus | None = None
     note: str | None = Field(default=None, max_length=2000)
+
+
+class MembersIn(BaseModel):
+    """More people on a block ("her sister joins"): each is booked on the
+    sessions named, or on the block's classes still ahead. The price is per
+    member, so the total grows by it (a discount amount stays as it was)."""
+
+    members: list[ClientRef] = Field(min_length=1)
+    session_ids: list[uuid.UUID] | None = None
 
 
 class ClassIn(BaseModel):
@@ -794,12 +812,14 @@ class EventCreate(ClientRef):
     taken now."""
 
     program_id: uuid.UUID
-    starts_at: dt.datetime
+    # Null: the date is to be set
+    starts_at: dt.datetime | None = None
     ends_at: dt.datetime | None = None
     duration_minutes: int | None = Field(default=None, ge=5, le=24 * 60)
     title: str | None = Field(default=None, max_length=160)
     team_ids: list[uuid.UUID] = []
-    adults: int = Field(default=1, ge=0, le=500)
+    # Default: one adult — none when `payer_attends` is false and there are children
+    adults: int | None = Field(default=None, ge=0, le=500)
     children: int = Field(default=0, ge=0, le=500)
     payer_attends: bool | None = None
     adult_price: Money | None = None
@@ -859,3 +879,5 @@ class PaymentResult(BaseModel):
     target: Literal["booking", "enrollment", "voucher", "sale"]
     target_id: uuid.UUID
     payment: PaymentState
+    # e.g. more was paid than it costs (kept, and said)
+    warning: str | None = None

@@ -576,7 +576,7 @@ async def test_matches_suggest_the_likely_income_lines(client: AsyncClient, fake
             date=day,
             kind="income",
             amount=amount,
-            account_id=bank,
+            account_id=extra.pop("account_id", bank),
             category_id=workshop,
             counterparty=who,
             **extra,
@@ -586,7 +586,8 @@ async def test_matches_suggest_the_likely_income_lines(client: AsyncClient, fake
     same_amount = await income("2026-10-20", 24000, "Lara")
     same_name = await income("2026-10-12", 12000, None, note="avans yettel tim bilding")
     await income("2026-10-05", 23000, "Lara")  # neither
-    await income("2026-10-05", 24000, "Yettel", currency="EUR")  # other currency
+    jar = accounts["Cash jar"]["id"]
+    await income("2026-10-05", 24000, "Yettel", currency="EUR", account_id=jar)  # other currency
     await income("2026-05-01", 24000, "Yettel")  # long before
     # Already the other invoice's line
     taken = await income("2026-10-06", 24000, "Yettel")

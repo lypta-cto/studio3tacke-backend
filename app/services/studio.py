@@ -18,7 +18,7 @@ here. What was paid is never stored on it — see `app/services/payments.py`.
 import datetime as dt
 import uuid
 from collections import defaultdict
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
 from app.models.money import EntryKind, MoneyEntry
+from app.models.sales import Voucher
 from app.models.studio import (
     Booking,
     BookingAttendee,
@@ -34,6 +35,7 @@ from app.models.studio import (
     ClassSession,
     Client,
     Program,
+    ProgramKind,
     SessionStatus,
 )
 from app.models.team import DEFAULT_TEAM
@@ -95,14 +97,17 @@ def from_wire(value: dt.datetime) -> dt.datetime:
     return value.astimezone(UTC)
 
 
-def from_db(value: dt.datetime) -> dt.datetime:
-    """A stored time, in UTC — SQLite hands it back without the offset."""
+def from_db(value: dt.datetime | None) -> dt.datetime | None:
+    """A stored time, in UTC — SQLite hands it back without the offset.
+    Null stays null (a session whose date is to be set)."""
+    if value is None:
+        return None
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def local(value: dt.datetime) -> dt.datetime:
+def local(value: dt.datetime | None) -> dt.datetime | None:
     """A stored time on Belgrade's clock, the way the page shows it."""
-    return from_db(value).astimezone(clock.LOCAL_TZ)
+    return None if value is None else from_db(value).astimezone(clock.LOCAL_TZ)
 
 
 def now_utc() -> dt.datetime:
@@ -222,13 +227,26 @@ def subtotal(
     return adults * (adult_price or ZERO) + children * (child_price or ZERO)
 
 
+def per_seat(total: Decimal, seats: int) -> Decimal:
+    """The price per seat that makes `total` — up to the next para, so the
+    seats never cost less than agreed (the cents over are a discount)."""
+    if seats < 1:
+        raise unprocessable("There is no seat to put that total on")
+    return (total / seats).quantize(CENT, rounding=ROUND_CEILING)
+
+
 def apply_discount(
-    obj, base: Decimal | None, given_total: Decimal | None, lump_sum: bool = False
+    obj,
+    base: Decimal | None,
+    given_total: Decimal | None,
+    lump_sum: bool = False,
+    raise_price=None,
 ) -> None:
     """Sets `obj.total`: `base` (the subtotal) less its discount — an amount
     or a percent. A `given_total` below the subtotal becomes the discount
-    ("25 000 instead of 27 000"). A lump sum (no price per seat at all) is
-    the total as given."""
+    ("25 000 instead of 27 000"); above it, `raise_price(total)` raises the
+    price per seat to match and returns the new subtotal. A lump sum (no
+    price per seat at all) is the total as given."""
     if obj.discount_amount is not None and obj.discount_percent is not None:
         raise unprocessable("A discount is an amount or a percent, not both")
     if lump_sum:
@@ -241,10 +259,12 @@ def apply_discount(
         return
     if given_total is not None:
         if given_total > base:
-            raise unprocessable(
-                "That total is more than the seats cost "
-                f"({payments.amount_text(base, obj.currency)}) — raise the price per seat instead"
-            )
+            if raise_price is None:
+                raise unprocessable(
+                    "That total is more than the seats cost "
+                    f"({payments.amount_text(base, obj.currency)}) — raise the price instead"
+                )
+            base = raise_price(given_total)
         obj.discount_amount = base - given_total if given_total < base else None
         obj.discount_percent = None
     discount = ZERO
@@ -257,14 +277,25 @@ def apply_discount(
 
 def recompute(booking: Booking, given_total: Decimal | None = None) -> None:
     """The total follows the seats, the prices and the discount. With no price
-    per seat at all, the total is a lump sum and stays as agreed."""
+    per seat at all, the total is a lump sum and stays as agreed. A total
+    above what the seats cost raises the price of every seat to total ÷
+    seats ("5 000 a person this time")."""
     no_prices = booking.adult_price is None and booking.child_price is None
     lump = no_prices and (given_total is not None or booking.total is not None)
+
+    def raise_price(total: Decimal) -> Decimal:
+        price = per_seat(total, booking.adults + booking.children)
+        booking.adult_price = price
+        if booking.children:
+            booking.child_price = price
+        return price * (booking.adults + booking.children)
+
     apply_discount(
         booking,
         subtotal(booking.adults, booking.children, booking.adult_price, booking.child_price),
         given_total,
         lump_sum=lump,
+        raise_price=raise_price,
     )
 
 
@@ -309,9 +340,18 @@ def people(booking: Booking, attendees: list[BookingAttendee]) -> dict[BookingSt
 # --- Sessions -------------------------------------------------------------------
 
 
-def check_times(starts_at: dt.datetime, ends_at: dt.datetime) -> None:
+def check_times(starts_at: dt.datetime | None, ends_at: dt.datetime | None) -> None:
+    if starts_at is None or ends_at is None:
+        return
     if from_db(ends_at) <= from_db(starts_at):
         raise unprocessable("A session ends after it starts")
+
+
+def check_dated(program: Program, starts_at: dt.datetime | None) -> None:
+    """A course's classes are counted on dated sessions; a workshop, an event
+    or a service can wait for its date."""
+    if starts_at is None and program.kind == ProgramKind.COURSE:
+        raise unprocessable(f"A session of {program.name} (a course) needs its date")
 
 
 def effective_capacity(found: ClassSession, program: Program) -> int | None:
@@ -469,11 +509,15 @@ async def capacity_warning(db: AsyncSession, found: ClassSession) -> str | None:
     return None
 
 
-async def set_start(db: AsyncSession, found: ClassSession, starts_at: dt.datetime) -> None:
+async def set_start(db: AsyncSession, found: ClassSession, starts_at: dt.datetime | None) -> None:
     """Moving a session with people on it keeps where it was first planned;
-    moving it back there forgets it."""
+    moving it back there forgets it. Setting the date of one still to
+    schedule is not a move."""
     old = from_db(found.starts_at)
     if starts_at == old:
+        return
+    if old is None or starts_at is None:
+        found.starts_at = starts_at
         return
     if found.rescheduled_from is not None and from_db(found.rescheduled_from) == starts_at:
         found.rescheduled_from = None
@@ -674,9 +718,9 @@ async def create_booking(
 
     entry = None
     if payload.payment is not None:
-        entry = await payments.record_payment(
-            db, await payments.target(db, booking_id=booking.id), payload.payment, user_id
-        )
+        target = await payments.target(db, booking_id=booking.id)
+        entry = await payments.record_payment(db, target, payload.payment, user_id)
+        warnings.append(await payments.overpaid(db, target))
     return booking, entry, "; ".join(w for w in warnings if w) or None
 
 
@@ -691,6 +735,11 @@ async def update_booking(db: AsyncSession, booking: Booking, updates: dict) -> N
         booking.discount_percent = None
     if updates.get("discount_percent") is not None:
         booking.discount_amount = None
+    if (
+        updates.get("status") == BookingStatus.CANCELLED
+        and booking.status != BookingStatus.CANCELLED
+    ):
+        await cancel_whole(db, booking)
     for field, value in updates.items():
         setattr(booking, field, value)
     if booking.payer_attends and booking.adults == 0 and "payer_attends" not in updates:
@@ -710,11 +759,17 @@ async def move_booking(
         raise unprocessable("That is the session it is on")
     if to.status == SessionStatus.CANCELLED:
         raise unprocessable("That session is cancelled")
+    if to.starts_at is None:
+        raise unprocessable("That session has no date yet — set its date first")
     if booking.status == BookingStatus.CANCELLED:
         raise unprocessable("This booking is cancelled")
     if booking.status in (BookingStatus.ATTENDED, BookingStatus.NO_SHOW):
         raise unprocessable("This booking already happened — it cannot move")
     here = await get_session(db, booking.session_id)
+    if here.starts_at is None:
+        raise unprocessable(
+            "This booking's session has no date yet — set the date of the session instead"
+        )
     program = await get_program(db, here.program_id)
     there = await get_program(db, to.program_id)
     if booking.enrollment_id is not None and there.id != program.id:
@@ -779,7 +834,7 @@ async def cancel(
         )
 
     if (not adults and not children) or (adults == booking.adults and children == booking.children):
-        booking.status = BookingStatus.CANCELLED
+        await cancel_whole(db, booking)
     else:
         booking.adults -= adults
         booking.children -= children
@@ -801,6 +856,53 @@ async def cancel(
     return await payments.record_refund(db, found, payload.refund, user_id)
 
 
+async def cancel_whole(db: AsyncSession, booking: Booking) -> list[Voucher]:
+    """The whole booking is off: a voucher used on it is free again (back to
+    sold), to be used another time. Returns those vouchers."""
+    booking.status = BookingStatus.CANCELLED
+    freed = list(
+        (await db.execute(select(Voucher).where(Voucher.redeemed_booking_id == booking.id)))
+        .scalars()
+        .all()
+    )
+    for voucher in freed:
+        await voucher_service.unredeem(db, voucher)
+    await db.flush()
+    return freed
+
+
+async def cancel_session(db: AsyncSession, found: ClassSession) -> str | None:
+    """The session is off: every booking still `booked` on it is cancelled
+    (a course class frees a make-up; a voucher used on one is free again).
+    Money is never given back by itself — the bookings that hold some are
+    named in the warning, to refund one by one."""
+    bookings = list(
+        (
+            await db.execute(
+                select(Booking).where(
+                    Booking.session_id == found.id, Booking.status == BookingStatus.BOOKED
+                )
+            )
+        ).scalars()
+    )
+    holding = []
+    states = await payments.booking_states(db, [b for b in bookings if b.enrollment_id is None])
+    for booking in bookings:
+        await cancel_whole(db, booking)
+        if booking.enrollment_id is None and states[booking.id].paid > 0:
+            payer = await db.get(Client, booking.client_id)
+            paid = Decimal(str(states[booking.id].paid))
+            holding.append(f"{payer.name} ({payments.amount_text(paid, booking.currency)})")
+    found.status = SessionStatus.CANCELLED
+    await db.flush()
+    if not holding:
+        return None
+    return (
+        f"Money was paid on {plural(len(holding), 'booking')} of this session — "
+        f"refund it from each if it goes back: {', '.join(holding)}"
+    )
+
+
 async def refund(
     db: AsyncSession, booking: Booking, payload: RefundIn, user_id: uuid.UUID | None
 ) -> MoneyEntry:
@@ -815,10 +917,10 @@ async def refund(
 async def pay(
     db: AsyncSession, booking: Booking, payload: BookingPay, user_id: uuid.UUID | None
 ) -> MoneyEntry | None:
-    """Marks a booking paid: writes the income line for what is due (or the
-    amount given), dated on the session's day unless another, into the cash
-    jar unless another account. `record=False` marks it settled with no
-    line."""
+    """Marks a booking paid — a thin alias of `POST /studio/payments`: the
+    income line for what is due (or the amount given), today unless another
+    day, into the cash jar unless another account. `record=False` marks it
+    settled with no line."""
     if booking.status == BookingStatus.CANCELLED:
         raise unprocessable("This booking is cancelled")
     if booking.enrollment_id is not None:
@@ -834,13 +936,11 @@ async def pay(
     if not payload.amount and (current.due is None or current.due <= 0):
         payer = await client_service.get_client(db, booking.client_id)
         raise unprocessable(f"Set a price for {payer.name} first — or give the amount paid")
-    session = await get_session(db, booking.session_id)
     return await payments.record_payment(
         db,
         found,
         PaymentIn(amount=payload.amount or None, account_id=payload.account_id, date=payload.date),
         user_id,
-        default_date=local(session.starts_at).date(),
     )
 
 
@@ -895,12 +995,19 @@ async def new_session(
     (or the program's) unless given; who ran it is the team named."""
     if program.archived:
         raise unprocessable(f"{program.name} is archived")
-    starts_at = from_wire(fields.pop("starts_at"))
+    starts_at = fields.pop("starts_at", None)
     ends_at = fields.pop("ends_at", None)
     duration = fields.pop("duration_minutes", None) or program.duration_minutes
-    ends_at = (
-        from_wire(ends_at) if ends_at is not None else starts_at + dt.timedelta(minutes=duration)
-    )
+    check_dated(program, starts_at)
+    if starts_at is None:
+        ends_at = None  # the date is to be set, and its length with it
+    else:
+        starts_at = from_wire(starts_at)
+        ends_at = (
+            from_wire(ends_at)
+            if ends_at is not None
+            else starts_at + dt.timedelta(minutes=duration)
+        )
     check_times(starts_at, ends_at)
     found = ClassSession(program_id=program.id, starts_at=starts_at, ends_at=ends_at, **fields)
     db.add(found)

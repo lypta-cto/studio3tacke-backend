@@ -107,8 +107,15 @@ async def create_voucher(
 ) -> VoucherResult:
     """Sold, with its payment in the same request."""
     voucher, entry = await voucher_service.create(db, payload, current_user.id)
+    warning = (
+        await payments.overpaid(db, await payments.target(db, voucher_id=voucher.id))
+        if entry is not None
+        else None
+    )
     return VoucherResult(
-        voucher=await voucher_service.voucher_read(db, voucher), entry=payments.brief(entry)
+        voucher=await voucher_service.voucher_read(db, voucher),
+        entry=payments.brief(entry),
+        warning=warning,
     )
 
 
@@ -313,7 +320,14 @@ async def list_sales(
 async def create_sale(payload: SaleCreate, db: SessionDep, current_user: CurrentUser) -> SaleResult:
     """A sale with its payment in the same request."""
     sale, entry = await service.create(db, payload, current_user.id)
-    return SaleResult(sale=await service.sale_read(db, sale), entry=payments.brief(entry))
+    warning = (
+        await payments.overpaid(db, await payments.target(db, sale_id=sale.id))
+        if entry is not None
+        else None
+    )
+    return SaleResult(
+        sale=await service.sale_read(db, sale), entry=payments.brief(entry), warning=warning
+    )
 
 
 @router.get("/sales/{sale_id}", response_model=SaleRead)

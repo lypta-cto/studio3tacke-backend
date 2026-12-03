@@ -359,6 +359,8 @@ async def test_transfers_move_money_and_balances_carry_across_months(client, rea
         "income": 8000,
         "expense": 3100,
         "net": 4900,
+        "payouts": 0,
+        "net_before_payouts": 4900,
         "closing": 24900,
         "refunds": 0,
         "other_books": 0,
@@ -423,6 +425,8 @@ async def test_currencies_are_summed_apart_and_never_converted(client, ready):
         "income": 50,
         "expense": 40,
         "net": 10,
+        "payouts": 0,
+        "net_before_payouts": 10,
         "closing": 10,
         "refunds": 0,
         "other_books": 0,
@@ -527,10 +531,26 @@ async def test_the_year_adds_up_each_month_without_transfers(client, ready):
     assert [m["month"] for m in year["months"]][:2] == ["2026-01", "2026-02"]
     assert year["months"][0]["totals"] == []
     assert year["months"][1]["totals"] == [
-        {"currency": "RSD", "income": 9000, "expense": 9410, "net": -410}
+        {
+            "currency": "RSD",
+            "income": 9000,
+            "expense": 9410,
+            "net": -410,
+            "payouts": 0,
+            "net_before_payouts": -410,
+            "adjustments": 0,
+        }
     ]
     assert year["months"][9]["totals"] == [
-        {"currency": "EUR", "income": 0, "expense": 40, "net": -40}
+        {
+            "currency": "EUR",
+            "income": 0,
+            "expense": 40,
+            "net": -40,
+            "payouts": 0,
+            "net_before_payouts": -40,
+            "adjustments": 0,
+        }
     ]
     assert {t["currency"] for t in year["totals"]} == {"RSD", "EUR"}
 

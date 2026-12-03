@@ -265,7 +265,32 @@ def downgrade() -> None:
         op.drop_index(op.f(f"ix_money_counts_{column}"), table_name="money_counts")
     op.drop_table("money_counts")
 
-    # A refund was money out: it stays out, as an expense
+    # A refund was money out: it stays out, as an expense — in "Other
+    # expense", not in the income category it gave back (an expense in an
+    # income category would be refused by the first version's rules)
+    if bind.scalar(sa.text("SELECT count(*) FROM money_entries WHERE kind = 'refund'")):
+        other = bind.scalar(
+            sa.text(
+                "SELECT id FROM money_categories WHERE direction = 'expense' "
+                "AND lower(name) = 'other expense' ORDER BY archived, sort_order LIMIT 1"
+            )
+        )
+        if other is None:
+            other = uuid.uuid4()
+            bind.execute(
+                sa.text(
+                    "INSERT INTO money_categories "
+                    "(id, name, direction, icon, color, archived, sort_order) "
+                    "VALUES (:id, 'Other expense', 'expense', 'i-lucide-circle-minus', "
+                    "'neutral', false, (SELECT COALESCE(MAX(sort_order), 0) + 1 "
+                    "FROM money_categories WHERE direction = 'expense'))"
+                ),
+                {"id": other},
+            )
+        bind.execute(
+            sa.text("UPDATE money_entries SET category_id = :c WHERE kind = 'refund'"),
+            {"c": other},
+        )
     _recreate_enum(
         "money_entry_kind", ["income", "expense", "transfer"], "money_entries", "kind", "expense"
     )

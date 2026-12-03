@@ -35,6 +35,8 @@ class VoucherStatus(enum.StrEnum):
     SOLD = "sold"
     REDEEMED = "redeemed"
     EXPIRED = "expired"
+    # The money went back in full: void, never redeemable
+    REFUNDED = "refunded"
 
 
 class SalesPointKind(enum.StrEnum):

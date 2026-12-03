@@ -11,7 +11,9 @@
   book), and the course block a class belongs to. Every existing booking is
   one adult at its old price: `adult_price` = `total` = `price`, and
   `marked_paid` where it was paid with no Money line. (Paid *with* a line
-  stays paid through that line — the next revision points it at the booking.)
+  stays paid through that line — the next revision points it at the booking
+  — and its total is the line's amount: less than the price is a discount,
+  more raises the price, no price makes it a lump sum.)
 - New: booking attendees, booking moves, course blocks (enrollments) and
   their members, vouchers, sales points, products and sales.
 
@@ -171,6 +173,18 @@ def upgrade() -> None:
     op.execute(
         "UPDATE studio_bookings SET adult_price = price, total = price, "
         "marked_paid = (paid AND money_entry_id IS NULL)"
+    )
+    # Paid through a line: what was paid is what it cost — so a booking paid
+    # 3 500 at a price of 4 000 does not turn "partly paid". Less than the
+    # price is a discount, more raises the price, no price is a lump sum.
+    op.execute(
+        "UPDATE studio_bookings b SET total = e.amount, "
+        "adult_price = CASE WHEN b.adult_price IS NOT NULL AND e.amount > b.adult_price "
+        "THEN e.amount ELSE b.adult_price END, "
+        "discount_amount = CASE WHEN b.adult_price IS NOT NULL AND e.amount < b.adult_price "
+        "THEN b.adult_price - e.amount ELSE NULL END "
+        "FROM money_entries e WHERE b.paid AND b.money_entry_id = e.id "
+        "AND e.kind = 'income' AND e.currency = b.currency"
     )
     # The model sets it on every insert; the default was only for the rows above
     op.alter_column("studio_bookings", "marked_paid", server_default=None)

@@ -49,6 +49,7 @@ from app.schemas.money import (
     YearSummary,
 )
 from app.services import money as service
+from app.services import payments
 
 router = APIRouter(
     prefix="/money",
@@ -120,6 +121,13 @@ async def update_account(
     updates = payload.model_dump(exclude_unset=True)
     _no_empty(updates, ("name", "kind", "currency", "opening_balance", "opening_date", "archived"))
     # Checked before anything changes, so a refusal leaves nothing half-set
+    if "currency" in updates and updates["currency"] != account.currency:
+        used = await service.entries_using_account(session, account_id)
+        if used:
+            raise service.unprocessable(
+                f"{account.name} has {_entries(used)} in {account.currency} — "
+                "its currency stays; open a new account for the other one"
+            )
     if "opening_date" in updates:
         await service.check_opening_date(session, account, updates["opening_date"])
     for field, value in updates.items():
@@ -256,9 +264,18 @@ async def list_entries(
     client_id: uuid.UUID | None = None,
     session_id: uuid.UUID | None = Query(default=None, description="Costs of that session"),
     team_member_id: uuid.UUID | None = None,
+    group: ExpenseGroup | None = Query(
+        default=None, description="Lines in that expense group's categories"
+    ),
+    adjustments_only: bool | None = Query(
+        default=None,
+        description="true: only count differences; false: none of them (what income and "
+        "expense add up); left out: both",
+    ),
     limit: int = Query(default=1000, ge=1, le=5000),
 ) -> list[EntryRead]:
-    """Newest first: the line just typed is the one on top."""
+    """Newest first: the line just typed is the one on top. Every number on
+    the Money page has a filter here that lists the lines it adds up."""
     start = end = None
     if month is not None:
         start, end = service.parse_month(_month(month))
@@ -273,6 +290,8 @@ async def list_entries(
         client_id=client_id,
         session_id=session_id,
         team_member_id=team_member_id,
+        group=group,
+        adjustments=adjustments_only,
     )
     result = await session.execute(
         select(MoneyEntry)
@@ -300,7 +319,18 @@ async def create_entry(
     session.add(entry)
     await session.flush()
     await session.refresh(entry)
-    return EntryRead.model_validate(entry)
+    return await _read_with_warning(session, entry)
+
+
+async def _read_with_warning(session: SessionDep, entry: MoneyEntry) -> EntryRead:
+    """A payment that takes a booking (block, voucher, sale) past its price
+    is kept — tips, a round number — and said."""
+    read = EntryRead.model_validate(entry)
+    links = {name: getattr(entry, name) for name in service.PAYMENT_LINKS}
+    if entry.kind == EntryKind.INCOME and any(links.values()):
+        found = await payments.target(session, **links)
+        read.warning = await payments.overpaid(session, found)
+    return read
 
 
 @router.get("/entries/{entry_id}", response_model=EntryRead)
@@ -315,11 +345,18 @@ async def update_entry(entry_id: uuid.UUID, payload: EntryUpdate, session: Sessi
     _no_empty(
         updates, ("date", "kind", "amount", "currency", "account_id", "needs_invoice", "book")
     )
-    if entry.count_id is not None and set(updates) & {"amount", "account_id", "currency"}:
-        raise service.unprocessable(
-            "This line is a count's difference — delete the count to undo it, "
-            "or change its category and note to explain it"
-        )
+    if entry.count_id is not None:
+        # The count decides what this line is; she only explains it
+        changed = [
+            field
+            for field, value in updates.items()
+            if field not in service.COUNT_LINE_EDITABLE and value != getattr(entry, field)
+        ]
+        if changed:
+            raise service.unprocessable(
+                "This line is a count's difference — change its category or note to "
+                "explain it, or delete the count to undo it"
+            )
     for field, value in updates.items():
         setattr(entry, field, value)
     # The rules run without autoflush; a refusal discards what was set
@@ -330,12 +367,16 @@ async def update_entry(entry_id: uuid.UUID, payload: EntryUpdate, session: Sessi
         raise
     await session.flush()
     await session.refresh(entry)
-    return EntryRead.model_validate(entry)
+    return await _read_with_warning(session, entry)
 
 
 @router.delete("/entries/{entry_id}", response_model=MessageResponse, dependencies=[MemberOnly])
 async def delete_entry(entry_id: uuid.UUID, session: SessionDep) -> MessageResponse:
     entry = await service.get_entry(session, entry_id)
+    if entry.count_id is not None:
+        raise service.unprocessable(
+            "This line is a count's difference — delete the count to remove it"
+        )
     await session.delete(entry)
     return MessageResponse(message="Entry deleted")
 
@@ -421,7 +462,11 @@ async def delete_count(count_id: uuid.UUID, session: SessionDep) -> MessageRespo
         await session.execute(select(MoneyEntry).where(MoneyEntry.count_id == count_id))
     ).scalars():
         await session.delete(entry)
+    await session.flush()
     await session.delete(count)
+    await session.flush()
+    # The counts after it compare with a different past now
+    await service.recount(session, count.account_id)
     return MessageResponse(message="Count deleted")
 
 

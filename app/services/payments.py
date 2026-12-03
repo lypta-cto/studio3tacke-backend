@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
 from app.models.money import Direction, EntryKind, MoneyEntry
-from app.models.sales import Sale, SaleKind, SalesPoint, Voucher
+from app.models.sales import Sale, SaleKind, SalesPoint, Voucher, VoucherStatus
 from app.models.studio import (
     Booking,
     ClassSession,
@@ -87,7 +87,9 @@ def local(value: dt.datetime) -> dt.datetime:
 
 
 def session_label(program: Program, found: ClassSession) -> str:
-    """ "Wheel throwing · Thu 10 Dec 18:00" """
+    """ "Wheel throwing · Thu 10 Dec 18:00" — or "· date to be set"."""
+    if found.starts_at is None:
+        return f"{found.title or program.name} · date to be set"
     at = local(found.starts_at)
     return f"{found.title or program.name} · {at:%a} {at.day} {at:%b %H:%M}"
 
@@ -155,9 +157,10 @@ def state(
     vouchers: list[Voucher] | None = None,
     *,
     marked: bool = False,
-    in_block: bool = False,
 ) -> PaymentState:
-    """What is owed and what came in, in the thing's currency."""
+    """What is owed and what came in, in the thing's currency. Marked paid
+    (settled outside the book) owes nothing; with no price agreed it is
+    `no_price`, whatever came in — an advance is not "paid"."""
     mine = (sums or {}).get(currency, {})
     income = mine.get("income", ZERO)
     refunded = mine.get("refund", ZERO)
@@ -167,13 +170,13 @@ def state(
     )
     covered = paid + covered_by_vouchers
     due = None if total is None else total - covered
+    if marked and due is not None and due > 0:
+        due = ZERO
 
-    if in_block:
-        status = "in_block"
-    elif marked:
+    if marked:
         status = "paid"
     elif total is None:
-        status = "paid" if covered > 0 else "unpaid"
+        status = "no_price"
     elif covered >= total:
         status = "paid"
     elif covered > 0:
@@ -192,24 +195,37 @@ def state(
 
 
 def settled(payment: PaymentState) -> bool:
-    return payment.status in ("paid", "in_block")
+    return payment.status == "paid"
+
+
+async def enrollment_states(
+    db: AsyncSession, blocks: list[Enrollment]
+) -> dict[uuid.UUID, PaymentState]:
+    ids = [b.id for b in blocks]
+    sums = await sums_for(db, "enrollment", ids)
+    vouchers = await vouchers_on(db, "enrollment", ids)
+    return {b.id: state(b.total, b.currency, sums.get(b.id), vouchers.get(b.id)) for b in blocks}
 
 
 async def booking_states(
     db: AsyncSession, bookings: list[Booking]
 ) -> dict[uuid.UUID, PaymentState]:
+    """A booking's own state — or, for a class of a course block, the
+    block's: an unpaid block leaves its classes unpaid."""
     ids = [b.id for b in bookings]
     sums = await sums_for(db, "booking", ids)
     vouchers = await vouchers_on(db, "booking", ids)
+    block_ids = {b.enrollment_id for b in bookings if b.enrollment_id is not None}
+    blocks = (
+        list((await db.execute(select(Enrollment).where(Enrollment.id.in_(block_ids)))).scalars())
+        if block_ids
+        else []
+    )
+    of_block = await enrollment_states(db, blocks)
     return {
-        b.id: state(
-            b.total,
-            b.currency,
-            sums.get(b.id),
-            vouchers.get(b.id),
-            marked=b.marked_paid,
-            in_block=b.enrollment_id is not None,
-        )
+        b.id: of_block[b.enrollment_id]
+        if b.enrollment_id is not None
+        else state(b.total, b.currency, sums.get(b.id), vouchers.get(b.id), marked=b.marked_paid)
         for b in bookings
     }
 
@@ -228,10 +244,8 @@ class Target:
     # Shown on the Money line: "Studio · Wheel throwing · Thu 10 Dec 18:00"
     note: str
     categories: list[str] = field(default_factory=list)
-    # A payment taken without a date: this day (the first version's "mark
-    # paid" dated it on the session's day); today otherwise
+    # Settled outside the book (a booking marked paid)
     marked: bool = False
-    in_block: bool = False
 
 
 async def target(
@@ -329,6 +343,15 @@ async def target(
     )
 
 
+async def overpaid(db: AsyncSession, found: Target) -> str | None:
+    """More came in than it costs: kept (a tip, a round number), and said."""
+    payment = await target_state(db, found)
+    if payment.due is None or payment.due >= 0 or found.marked:
+        return None
+    extra = amount_text(-Decimal(str(payment.due)), found.currency)
+    return f"{extra} more than this {WHAT[found.kind]} costs has been paid"
+
+
 async def target_state(db: AsyncSession, found: Target) -> PaymentState:
     sums = await sums_for(db, found.kind, [found.id])
     vouchers = (
@@ -396,6 +419,9 @@ async def record_payment(
     )
     db.add(entry)
     await db.flush()
+    if isinstance(found.obj, Voucher) and found.obj.status == VoucherStatus.REFUNDED:
+        found.obj.status = VoucherStatus.SOLD  # paid again
+        await db.flush()
     return entry
 
 
@@ -405,6 +431,11 @@ async def record_refund(
     """A refund line for the thing — at most what was paid for it — in the
     income category its last payment was in, so the refund reduces that
     income."""
+    voucher = found.obj if isinstance(found.obj, Voucher) else None
+    if voucher is not None and voucher.status == VoucherStatus.REDEEMED:
+        raise unprocessable(
+            f"Voucher {voucher.code} was used on {voucher.redeemed_on} — take it off first"
+        )
     paid = Decimal(str((await target_state(db, found)).paid))
     if payload.amount > paid:
         raise unprocessable(
@@ -447,6 +478,10 @@ async def record_refund(
     )
     db.add(entry)
     await db.flush()
+    if voucher is not None and payload.amount == paid:
+        # All of it went back: the voucher is void
+        voucher.status = VoucherStatus.REFUNDED
+        await db.flush()
     return entry
 
 

@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -21,11 +21,23 @@ SessionLocal = async_sessionmaker(
 )
 
 
+# Work that must happen before a request's changes are committed, whatever
+# route made them — Money registers the recount of jar counts here
+# (`app/services/money.py:recount_pending`).
+BEFORE_COMMIT: list[Callable[[AsyncSession], Awaitable[None]]] = []
+
+
+async def finish(session: AsyncSession) -> None:
+    for hook in BEFORE_COMMIT:
+        await hook(session)
+
+
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency. Commits on success, rolls back on any exception."""
     async with SessionLocal() as session:
         try:
             yield session
+            await finish(session)
             await session.commit()
         except Exception:
             await session.rollback()

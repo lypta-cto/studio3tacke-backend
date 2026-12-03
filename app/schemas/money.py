@@ -110,6 +110,10 @@ class EntryFields(BaseModel):
     kind: EntryKind | None = None
     amount: PositiveMoney | None = None
     currency: Currency | None = None
+    # A card charge in another currency: what it was in (shown, not summed);
+    # `amount` is then what left the account, in its currency
+    original_amount: PositiveMoney | None = None
+    original_currency: Currency | None = None
     account_id: uuid.UUID | None = None
     to_account_id: uuid.UUID | None = None
     category_id: uuid.UUID | None = None
@@ -155,6 +159,8 @@ class EntryRead(BaseModel):
     kind: EntryKind
     amount: Decimal
     currency: str
+    original_amount: Decimal | None
+    original_currency: str | None
     account_id: uuid.UUID
     to_account_id: uuid.UUID | None
     category_id: uuid.UUID | None
@@ -169,15 +175,18 @@ class EntryRead(BaseModel):
     voucher_id: uuid.UUID | None
     sale_id: uuid.UUID | None
     session_id: uuid.UUID | None
-    # Set on an adjustment: the count it is the difference of
+    # Set on an adjustment: the count it is the difference of. Such a line
+    # is not income or expense (it corrects the balance)
     count_id: uuid.UUID | None
     created_by_id: uuid.UUID | None
     created_at: dt.datetime
     updated_at: dt.datetime
+    # On a write only: worth telling her, e.g. more was paid than was due
+    warning: str | None = None
 
-    @field_serializer("amount")
-    def _number(self, value: Decimal) -> float:
-        return float(value)
+    @field_serializer("amount", "original_amount")
+    def _number(self, value: Decimal | None) -> float | None:
+        return None if value is None else float(value)
 
 
 class Counterparty(BaseModel):
@@ -202,7 +211,8 @@ class AccountMonth(BaseModel):
     Balances are physical — the jar holds both books' money — so
     `other_books` is what the other book's lines moved (signed), and
     closing = opening + income − expense + transfers in − transfers out +
-    other_books. `income` is already net of `refunds`."""
+    other_books + adjustments. `income` is already net of `refunds`;
+    `adjustments` are the count differences (signed), in neither."""
 
     account_id: uuid.UUID
     name: str
@@ -216,12 +226,16 @@ class AccountMonth(BaseModel):
     transfers_in: float
     transfers_out: float
     other_books: float
+    adjustments: float
     closing: float
 
 
 class CurrencyTotals(BaseModel):
     """`income` is net of `refunds`; `net` = income − expense (the book's
-    result); `closing` is physical (every book)."""
+    result); `payouts` is the expenses in the payouts group (wages and the
+    profit split — inside `expense`), `net_before_payouts` = net + payouts,
+    what the studio earned before the team took its share; `closing` is
+    physical (every book)."""
 
     currency: str
     opening: float
@@ -229,8 +243,11 @@ class CurrencyTotals(BaseModel):
     refunds: float
     expense: float
     net: float
+    payouts: float
+    net_before_payouts: float
     other_books: float
-    # Count differences (in income and expense above), to explain
+    # Count differences (signed): they move the balance and are in neither
+    # income nor expense — "Count differences" on their own
     adjustments: float
     closing: float
 
@@ -299,10 +316,16 @@ class MonthSummary(BaseModel):
 
 
 class FlowTotals(BaseModel):
+    """Like the month's totals: income net of refunds, expenses, net, the
+    payouts in them and the net before them; count differences apart."""
+
     currency: str
     income: float
     expense: float
     net: float
+    payouts: float
+    net_before_payouts: float
+    adjustments: float
 
 
 class YearMonth(BaseModel):

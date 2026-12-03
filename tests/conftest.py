@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import (  # noqa: E402
     create_async_engine,
 )
 
-from app.core.database import get_session  # noqa: E402
+from app.core.database import finish, get_session  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import Base  # noqa: E402
 
@@ -60,6 +60,7 @@ async def client(session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
         # Like the real one: a refused request leaves nothing behind
         try:
             yield session
+            await finish(session)
             await session.commit()
         except Exception:
             await session.rollback()

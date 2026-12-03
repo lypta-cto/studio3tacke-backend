@@ -8,6 +8,7 @@ a payment that becomes a line in Money's cash jar.
 import pytest
 from httpx import AsyncClient
 
+from app.core import clock
 from app.core.config import settings
 from app.models.user import Role
 from tests.test_money import signed_in
@@ -345,7 +346,8 @@ async def test_marking_paid_writes_the_income_line_in_money(client, headers):
     assert entry["kind"] == "income"
     assert entry["amount"] == 3500
     assert entry["currency"] == "RSD"
-    assert entry["date"] == "2026-11-20"
+    # Today, like every payment (not the session's day, as the first version did)
+    assert entry["date"] == clock.today().isoformat()
     assert entry["counterparty"] == "Lara"
     assert accounts[entry["account_id"]] == "Cash jar"
     assert categories[entry["category_id"]] == "Workshop"
@@ -373,11 +375,11 @@ async def test_marking_paid_writes_the_income_line_in_money(client, headers):
     response = await client.post(f"{STUDIO}/bookings/{lara['id']}/pay", json={}, headers=headers)
     assert response.status_code == 409
 
-    # The month in Money counts it
+    # The month in Money counts it (Lara's line is today's)
     month = (
         await client.get(f"{MONEY}/summary", params={"month": "2026-11"}, headers=headers)
     ).json()
-    assert next(t for t in month["totals"] if t["currency"] == "RSD")["income"] == 11500
+    assert next(t for t in month["totals"] if t["currency"] == "RSD")["income"] == 8000
 
 
 async def test_unmarking_paid_deletes_the_line_it_wrote(client, headers):

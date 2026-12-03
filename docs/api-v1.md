@@ -31,14 +31,14 @@ Conventions:
   {
     "amount": 15300,        // default: what is still due
     "account_id": "…",      // default: the cash jar
-    "date": "2026-12-10",   // default: today (the legacy /pay: the session's day)
+    "date": "2026-12-10",   // default: today
     "category_id": "…",     // default: the one that fits (below)
     "note": "…",            // default: "Studio · Wheel throwing · Thu 10 Dec 18:00"
     "needs_invoice": true   // default: true when the payer is a company
   }
   ```
 
-  Each income category is found by name, falling back to "Other income":
+  Each income category is found by name; a missing one is made again:
 
   | Paid for | Category |
   |---|---|
@@ -48,6 +48,169 @@ Conventions:
   | service sale | Services (kiln firing…) |
   | voucher | Voucher |
   | product sale | Product sale |
+
+## Changes after review (2026-12-03, migration `9c2e7d41b5a8`)
+
+Read this first if you built screens against the earlier version of this
+file. Everything below it is already updated.
+
+**Payment state** (`PaymentState`, on bookings, blocks, vouchers, sales)
+
+- `status` values are now `unpaid | partly_paid | paid | no_price`.
+  `in_block` is gone.
+- `no_price`: there is no total (nothing agreed), whatever came in. An event
+  with an advance and no agreed price reads `no_price`, not `paid`, and is
+  not settled (`paid: false`).
+- A **class of a course block** (`enrollment_id` set) carries its **block's**
+  `payment` (the block's total, paid, due, status) — an unpaid block makes
+  its classes `unpaid`, and they count in the session's and the agenda's
+  `unpaid` once attended. Tell a class by `enrollment_id`.
+- `marked_paid: true` reports `due: 0` (it was the remaining amount).
+
+**Money: count differences are not income or expense**
+
+- A count's line (`count_id` set) is left out of `income`, `expense`, `net`,
+  `categories`, `groups` and `payouts` in the month and the year. It still
+  moves every balance.
+- `MonthSummary.accounts[]` adds `adjustments` (signed). Closing =
+  opening + income − expense + transfers in − transfers out + other_books +
+  adjustments.
+- `MonthSummary.totals[].adjustments` is now the signed sum of count
+  differences, **not included** in income/expense (it used to be "included
+  above"). Show it on its own as "Count differences".
+- `YearSummary.months[].totals[]` and `.totals[]` (`FlowTotals`) add
+  `adjustments`, `payouts` and `net_before_payouts`.
+- **Counts follow the book.** A count says "the balance was X at the end of
+  that day". `expected` = opening + every line up to that day + the
+  differences of the earlier counts; `difference` = counted − expected; its
+  line is rewritten whenever an earlier line or count is added, changed or
+  deleted, so counts entered in any order read right. Re-read
+  `GET /money/counts` (and `/balance`) after changing older lines. A count
+  that matches has no line (`entry: null`).
+- **A count's line is locked**: `PATCH /money/entries/{id}` on it is a 422
+  if it changes `kind`, `date`, `book`, `amount`, `account_id`,
+  `to_account_id`, `currency` or any link; only `category_id`, `note` and
+  `counterparty` may change (sending the same values back is fine).
+  `DELETE /money/entries/{id}` on it is a 422 — delete the count.
+
+**Money: summaries**
+
+- `MonthSummary.totals[]` adds `payouts` (the expenses in the payouts group,
+  inside `expense`) and `net_before_payouts` = net + payouts. A profit split
+  no longer has to read as a loss.
+
+**Money: entries**
+
+- New fields on `EntryCreate`/`EntryUpdate`/`EntryRead`: `original_amount`,
+  `original_currency` (a card charge in EUR: what it was in; shown, never
+  summed). Both or neither; the original currency differs from `currency`.
+- **Bank and "other" accounts hold only their own currency.** A line in
+  another currency on them is a 422: *"Bank account holds RSD — enter the
+  RSD that left it as the amount, and the 40 EUR as the original amount"*.
+  Send `{amount: 4700, original_amount: 40, original_currency: "EUR"}`.
+  Cash jar and wallets may still hold EUR. (Checked when a line is created
+  or its amount/currency/account/kind changes; old lines can still be
+  edited otherwise.) A count on a bank account is in its currency (422).
+- `EntryRead.warning` (string or null) on `POST` / `PATCH`: e.g. *"1 000 RSD
+  more than this booking costs has been paid"*. Overpaying is allowed.
+- New refusals (422) for a line that pays for something (`booking_id`,
+  `enrollment_id`, `voucher_id`, `sale_id`): not in the studio's book
+  (*"A payment for a booking is in the studio's book"*); a course class's
+  `booking_id` (*"This class is paid with its course block — put the line
+  on the block"*); a currency other than the thing's; a refund above what
+  was paid (*"5 500 RSD was paid for this booking — at most that can go
+  back"*).
+- `GET /money/entries` adds `group=fixed|variable|materials|marketing|payouts|other`
+  and `adjustments_only=true|false` (true: only count lines; false: none —
+  what income and expense add up; left out: both).
+
+**Money: accounts and categories**
+
+- `PATCH /money/accounts/{id}` with another `currency` is a 422 once the
+  account has lines.
+- A payment whose category (Workshop, Course, Birthday party, Team building,
+  Other income, Services, Voucher, Product sale) is missing — renamed or
+  deleted — makes that category again (an archived one is brought back);
+  it no longer falls into the first income category.
+- The migration merges "Owner draw" into "Profit split" (one category).
+
+**Studio: sessions — "date to be set"**
+
+- `SessionRead.starts_at` and `ends_at` can be **null**: the date is to be
+  set. Not for a course (422 *"A session of X (a course) needs its date"*).
+- `POST /studio/sessions` without `starts_at` makes one; so does
+  `POST /studio/events` without `starts_at`.
+- `PATCH /studio/sessions/{id}` `{starts_at}` sets the date later (the end
+  is the program's length unless given; no `rescheduled_from`);
+  `{starts_at: null}` puts it back to "to be set".
+- `GET /studio/overview` adds `to_schedule: SessionRead[]` (every session
+  whose date is to be set, not cancelled, whatever the range).
+- `GET /studio/sessions` adds `scheduled=true|false`; without a range the
+  list ends with the sessions to schedule; a range holds only dated ones.
+- `Visit.starts_at` (client history) can be null; such a booking counts in
+  `stats.upcoming`.
+- Moving a booking to or from a session without a date is a 422; "Everyone
+  came" on one is a 422.
+
+**Studio: cancelling**
+
+- `PATCH /studio/sessions/{id}` `{status: "cancelled"}` cancels every
+  booking still `booked` on it (a class frees a make-up; a voucher used on
+  one goes back to `sold`). Money is never refunded by itself:
+  `SessionDetail.warning` names the bookings holding money, e.g. *"Money was
+  paid on 1 booking of this session — refund it from each if it goes back:
+  Ana (4 000 RSD)"*. `SessionDetail` has a new `warning` field (null on
+  reads).
+- Cancelling a whole booking (`/cancel` with nothing named, or `PATCH
+  {status: "cancelled"}`) takes its redeemed vouchers off (back to `sold`).
+- `PATCH /studio/enrollments/{id}` `{status: "cancelled"}` cancels its
+  classes still `booked` and takes its vouchers off.
+
+**Studio: prices**
+
+- A `total` **above** what the seats cost is accepted (no 422): every seat
+  gets total ÷ seats (adult and child price alike), rounded up to the para;
+  the cents over are a `discount_amount` (16 000 for 3 seats → 5 333.34 a
+  seat, discount 0.02). Same for a course block (price per member).
+- `EventCreate.adults` defaults to null: one adult, or none when
+  `payer_attends: false` and there are children (a kids' party has no
+  phantom adult seat).
+
+**Vouchers**
+
+- Status adds `refunded`: a refund of everything paid for it voids it. Not
+  redeemable; `PATCH {status: "refunded"}` is a 422 (refund it instead);
+  `PATCH {status: "sold"}` brings it back, and a new payment does too.
+- Redeeming needs a **paid** voucher: 422 *"Voucher V-2026-002 is not paid
+  yet (0 RSD of 9 000 RSD) — record its payment first"*; a refunded one:
+  422 *"Voucher V-2026-001 was refunded — it cannot be used"*.
+- Refunding a voucher that is used is a 422 (take it off first).
+
+**Payments**
+
+- `PaymentResult.warning`, `VoucherResult.warning`, `SaleResult.warning`
+  (new on sales) and `BookingResult.warning` say when more was paid than it
+  costs.
+- `POST /studio/bookings/{id}/pay` stays as a **thin alias** of
+  `POST /studio/payments {booking_id}` (plus `record: false`), and its date
+  now defaults to **today**, not the session's day. Prefer
+  `/studio/payments`. `DELETE …/pay` is unchanged.
+
+**Course blocks**
+
+- New `POST /studio/enrollments/{id}/members`
+  `{members: ClientRef[], session_ids?: uuid[]}` → `EnrollmentResult`. Each
+  new member is booked on the sessions named, or on the block's classes
+  still `booked`; the total grows by the price per member. 409 when already
+  on it; 422 when the block is not active.
+
+**Clients**
+
+- `stats.regular`: 3 or more distinct visits, where all the classes of a
+  course block count as **one** visit. `stats.visits` still counts every
+  attended booking.
+
+---
 
 ## Payment state (worked out, never stored)
 
@@ -60,15 +223,16 @@ Every booking, course block, voucher and sale has a `payment`:
 - `paid` is the sum of the income lines pointing at the thing, minus the
   refunds pointing at it.
 - `vouchers` is the value of the vouchers redeemed on it (no money).
-- `due` = total − paid − vouchers. It is negative when overpaid, and `null`
-  when there is no total.
+- `due` = total − paid − vouchers. It is negative when overpaid, `0` when
+  marked paid, and `null` when there is no total.
 - `status` is one of:
   - `unpaid`
   - `partly_paid`
   - `paid`
-  - `in_block`: a class paid by its course block
+  - `no_price`: no total agreed (whatever came in)
 - A booking is also settled when it was **marked paid** with no line
   (`marked_paid: true`, the old "paid outside the book").
+- A class of a course block carries its block's `payment`.
 
 Deleting a payment line in Money makes the thing unpaid again. The book is
 the truth.
@@ -113,7 +277,7 @@ the truth.
 
 ```
 {id, program_id, program: {id, name, kind, event_type, color, price, child_price, currency},
- title, starts_at, ends_at, rescheduled_from, capacity, effective_capacity,
+ title, starts_at (null: date to be set), ends_at, rescheduled_from, capacity, effective_capacity,
  led_by, team: [{id, name, color}], note, status: planned|done|cancelled,
  taken, attended, no_show, booking_count, paid, unpaid}
 ```
@@ -129,16 +293,17 @@ the truth.
 
 - `bookings: BookingRead[]`, sorted A–Z by payer;
 - `money: [{currency, income, costs, result}]`;
-- `costs: EntryBrief[]`.
+- `costs: EntryBrief[]`;
+- `warning`: after a change (a cancelled session's bookings that hold money).
 
 | | |
 |---|---|
-| `GET /studio/overview?from=&to=` | The agenda. A week from today unless a range is given. Returns `{start, end, sessions, session_count, taken, capacity, unpaid}`. |
-| `GET /studio/sessions?from=&to=&program_id=&status=&kind=` | Oldest first. |
-| `POST /studio/sessions` | `{program_id, starts_at, ends_at? \| duration_minutes?, capacity?, team_ids?, led_by?, title?, note?, status?}` |
+| `GET /studio/overview?from=&to=` | The agenda. A week from today unless a range is given. Returns `{start, end, sessions, session_count, taken, capacity, unpaid, to_schedule}`. |
+| `GET /studio/sessions?from=&to=&program_id=&status=&kind=&scheduled=` | Oldest first, those to schedule last. |
+| `POST /studio/sessions` | `{program_id, starts_at?, ends_at? \| duration_minutes?, capacity?, team_ids?, led_by?, title?, note?, status?}`. No `starts_at`: date to be set (not a course). |
 | `POST /studio/sessions/series` | A course's weeks: `{program_id, starts_at, count, weekdays?, every_weeks?, team_ids?, …}` |
 | `GET /studio/sessions/{id}` | `SessionDetail` |
-| `PATCH /studio/sessions/{id}` | `team_ids` replaces the team. Moving `starts_at` without `ends_at` keeps the length. Moving a session that has bookings sets `rescheduled_from` (the first planned start); moving it back there clears it. |
+| `PATCH /studio/sessions/{id}` | `team_ids` replaces the team. Moving `starts_at` without `ends_at` keeps the length. Moving a session that has bookings sets `rescheduled_from` (the first planned start); moving it back there clears it. Setting the date of one to schedule is the same edit; `starts_at: null` unsets it. `status: cancelled` cancels its booked bookings (see Changes). |
 | `DELETE /studio/sessions/{id}` | 409 while anyone is booked on it. Cancel it instead (`status: cancelled`). |
 | `POST /studio/sessions/{id}/attended` | Everyone still `booked` came, named attendees included, and the session is `done`. Returns `{session, changed}`. |
 
@@ -166,7 +331,9 @@ How the fields work:
   - The total is null while there is no price.
 - **Total given with seat prices**: when `total` is sent and there is a seat
   price (in the request or the program), the discount is set so that the
-  total comes out right. A total above the subtotal is a 422.
+  total comes out right. A total above the subtotal raises every seat's
+  price to total ÷ seats (rounded up to the para; the cents over are the
+  discount).
 - **Lump sum**: when `total` is sent and there is no seat price anywhere, the
   total is the agreed sum for the whole booking (`adult_price` is null).
   This is how an event at one price is booked.
@@ -193,7 +360,7 @@ How the fields work:
 | `POST /studio/bookings/{id}/move` | `{session_id, note?}`. **Move** (below). |
 | `POST /studio/bookings/{id}/cancel` | `{adults?, children?, attendee_ids?, refund?: RefundIn, note?}`. **Partial cancel with refund** (below). |
 | `POST /studio/bookings/{id}/refund` | `RefundIn {amount, account_id?, date?, note?}`. Money back without cancelling seats. |
-| `POST /studio/bookings/{id}/pay` | The first version's "mark paid": `{amount?, account_id?, date?, record?}`. Writes the income line for what is due, dated on the session's day. `record: false` marks it paid with no line. Refusals: 409 when already settled; 422 when there is no price and no amount; 422 for a class (use its block). |
+| `POST /studio/bookings/{id}/pay` | The first version's "mark paid", a thin alias of `POST /studio/payments`: `{amount?, account_id?, date?, record?}`. Writes the income line for what is due, dated today. `record: false` marks it paid with no line. Refusals: 409 when already settled; 422 when there is no price and no amount; 422 for a class (use its block). |
 | `DELETE /studio/bookings/{id}/pay` | Unmarks it and deletes the income lines it wrote. Refusals: 409 when a refund exists; 409 when nothing is marked. |
 
 `BookingCreate`, a `ClientRef` for the payer plus:
@@ -275,6 +442,7 @@ A class cancelled in time is not used, which frees a make-up.
 | `POST /studio/enrollments` | `{client_id \| name…, program_id, members?: ClientRef[], classes_per_block?, price?, discount_*?, total?, first_session_id? \| session_ids?, starts_on?, payment?, voucher_ids?}`. Members default to the payer. Each member is booked on the course's next `classes_per_block` sessions from `first_session_id`. The price is per member. A `total` below price × members becomes the discount (a family price). |
 | `GET` / `PATCH /studio/enrollments/{id}` | The PATCH takes price, discount, total, classes (not below what a member used or booked), status and note. |
 | `DELETE /studio/enrollments/{id}` | 409 once money, a voucher or a class that happened hangs off it. |
+| `POST /studio/enrollments/{id}/members` | `{members: ClientRef[], session_ids?}`: someone joins; booked on the block's classes still ahead (or the sessions named); the total grows by the price per member. |
 | `POST /studio/enrollments/{id}/classes` | `{client_id, session_id, makeup?: true}` books a make-up or a class not yet booked. 422 when the member has nothing left to schedule. |
 
 Classes are bookings. Cancel one with `POST /studio/bookings/{id}/cancel`
@@ -293,7 +461,7 @@ use `POST /studio/payments` with `enrollment_id`.
 | | |
 |---|---|
 | `GET /studio/events?from=&to=` | The sessions of event programs. |
-| `POST /studio/events` | **Record an event with its advance** in one request: `{program_id, starts_at, ends_at?, title?, team_ids?, client_id \| name, kind?: company, adults?, children?, payer_attends?, adult_price? \| total?, advance?: PaymentIn}`. Returns `EventResult {event, warning?, entry?}`. |
+| `POST /studio/events` | **Record an event with its advance** in one request: `{program_id, starts_at? (none: date to be set), ends_at?, title?, team_ids?, client_id \| name, kind?: company, adults?, children?, payer_attends?, adult_price? \| total?, advance?: PaymentIn}`. Returns `EventResult {event, warning?, entry?}`. |
 | `GET /studio/events/{session_id}` | `EventRead` |
 
 - **Costs** are expenses in Money with `session_id` set to the event's
@@ -308,7 +476,7 @@ use `POST /studio/payments` with `enrollment_id`.
 ```
 {id, code, buyer_id, buyer_name, recipient_id, recipient_name, program_kind, program_id,
  program_name, value, currency, channel, sold_on, valid_until,
- status: sold|redeemed|expired, redeemed_on, redeemed_booking_id, redeemed_enrollment_id,
+ status: sold|redeemed|expired|refunded, redeemed_on, redeemed_booking_id, redeemed_enrollment_id,
  redeemed_for, payment, payments, note, created_at}
 ```
 
@@ -318,14 +486,15 @@ use `POST /studio/payments` with `enrollment_id`.
 | `POST /studio/vouchers` | **Sell a voucher with its payment**: `{buyer: ClientRef, recipient_id? \| recipient_name?, program_kind? (workshop) \| program_id?, value? (the program's price), currency?, channel? (the buyer's), sold_on? (today), valid_until?, code? (V-YYYY-NNN), payment?}` |
 | `GET` / `PATCH /studio/vouchers/{id}` | Recipient, validity, value, code, note, and `status: expired` or `status: sold`. |
 | `DELETE /studio/vouchers/{id}` | 409 once paid or used. |
-| `POST /studio/vouchers/{id}/redeem` | `{booking_id \| enrollment_id, date?}`. Its value counts toward that booking's or block's `payment.vouchers`. **No new money.** |
+| `POST /studio/vouchers/{id}/redeem` | `{booking_id \| enrollment_id, date?}`. Its value counts toward that booking's or block's `payment.vouchers`. **No new money.** Only a paid voucher (422 otherwise). |
 | `DELETE /studio/vouchers/{id}/redeem` | Back to sold. |
 
 Redeeming can also go with the booking: `voucher_ids` in `BookingCreate`
 or `EnrollmentCreate`. The rules:
 
 - A voucher can be used once (409).
-- An expired voucher, or one in another currency, is a 422.
+- An expired, refunded or unpaid voucher, or one in another currency, is a 422.
+- Cancelling the booking (or block) it was used on takes it off (back to `sold`).
 - A voucher for another program or kind is allowed; the response carries a
   `warning`.
 
@@ -362,7 +531,7 @@ or `EnrollmentCreate`. The rules:
 | | |
 |---|---|
 | `POST /studio/payments` | A `PaymentIn` plus exactly one of `booking_id`, `enrollment_id`, `voucher_id` or `sale_id`. Returns `PaymentResult {entry, target, target_id, payment}`. 422 when nothing is due and no amount is given. A course class is paid on its block. |
-| `POST /studio/refunds` | A `RefundIn` (`{amount, account_id?, date?, note?}`) plus exactly one target. At most what was paid. The refund goes into the income category of the last payment, so it lowers that income. |
+| `POST /studio/refunds` | A `RefundIn` (`{amount, account_id?, date?, note?}`) plus exactly one target. At most what was paid. The refund goes into the income category of the last payment, so it lowers that income. Refunding all of a voucher makes it `refunded`; a used voucher is taken off first (422). |
 
 ## Money additions — `/money`
 
@@ -386,18 +555,23 @@ or `EnrollmentCreate`. The rules:
     | `client_id` | any |
     | `count_id` | read-only |
 
-  - `GET /money/entries?book=studio|radnja|all&client_id=&session_id=&team_member_id=`,
+  - `GET /money/entries?book=studio|radnja|all&client_id=&session_id=&team_member_id=&group=&adjustments_only=`,
     plus the filters it had before. Transfers show in every book.
-  - A count's adjustment line keeps its amount, account and currency (422 on
-    change). Its category and note can be edited.
+  - `original_amount` / `original_currency`: a card charge in another
+    currency. A bank (or "other") account holds only its own currency.
+  - A count's adjustment line keeps its kind, date, book, amount, account
+    and currency (422 on change) and cannot be deleted on its own. Its
+    category, note and counterparty can be edited.
 - **Summary**: `GET /money/summary?month=&book=studio|radnja` and
   `/summary/year?year=&book=`.
   - `book`: the book shown.
   - `accounts[]` adds `refunds` and `other_books`, the other book's movements
     through the same account, signed. Closing is physical:
     opening + income − expense + transfers in − transfers out + other_books.
-  - `totals[]` adds `refunds`, `other_books` and `adjustments` (the count
-    differences included in income and expense).
+  - `accounts[]` and `totals[]` add `adjustments`: the count differences,
+    signed — in the balance, **not** in income, expense or net.
+  - `totals[]` adds `refunds`, `other_books`, `payouts` and
+    `net_before_payouts`.
   - `income` is net of refunds, both in totals and per category.
   - New lists:
     - `groups`: `[{group, currency, amount, count, share}]`;
@@ -410,8 +584,10 @@ or `EnrollmentCreate`. The rules:
 - **Counts**:
   - `POST /money/counts`: `{account_id, counted, date?, currency?, note?}`.
     Returns `CountRead {…, expected, difference, entry}`. A non-zero
-    difference writes an income or expense line in "Count difference"
-    (made on demand) in the studio book, on that day.
+    difference writes a line in "Count difference" (made on demand) on that
+    day, pointing at the count (`count_id`): it moves the balance and is
+    neither income nor expense. Every count of the account is worked out
+    again when an earlier line or count changes.
   - `GET /money/counts?account_id=`.
   - `DELETE /money/counts/{id}` deletes the count and its line.
 

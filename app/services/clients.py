@@ -47,7 +47,8 @@ from app.schemas.studio import (
 from app.services import payments
 from app.services.money import unprocessable
 
-# Three visits make someone a regular
+# Three visits make someone a regular — a course block counts as one visit
+# (four classes of one block are one decision to come, not three)
 REGULAR_VISITS = 3
 
 
@@ -55,7 +56,9 @@ def not_found(what: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"{what} not found")
 
 
-def as_utc(value: dt.datetime) -> dt.datetime:
+def as_utc(value: dt.datetime | None) -> dt.datetime | None:
+    if value is None:
+        return None
     return value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
 
 
@@ -182,6 +185,8 @@ async def stats(db: AsyncSession, client_ids: list[uuid.UUID]) -> dict[uuid.UUID
     first: dict[uuid.UUID, dt.datetime] = {}
     last: dict[uuid.UUID, dt.datetime] = {}
     upcoming: dict[uuid.UUID, dt.datetime] = {}
+    # What makes a regular: each visit, but a course block once
+    distinct: dict[uuid.UUID, set] = defaultdict(set)
 
     for a in seen:
         s = result[a.client_id]
@@ -197,17 +202,18 @@ async def stats(db: AsyncSession, client_ids: list[uuid.UUID]) -> dict[uuid.UUID
             s.no_shows += 1
         elif a.status == BookingStatus.ATTENDED:
             s.visits += 1
-            first[a.client_id] = min(first.get(a.client_id, starts_at), starts_at)
-            last[a.client_id] = max(last.get(a.client_id, starts_at), starts_at)
+            distinct[a.client_id].add(a.booking.enrollment_id or a.booking.id)
+            if starts_at is not None:
+                first[a.client_id] = min(first.get(a.client_id, starts_at), starts_at)
+                last[a.client_id] = max(last.get(a.client_id, starts_at), starts_at)
             if a.program.name not in programs[a.client_id]:
                 programs[a.client_id].append(a.program.name)
-        elif (
-            a.status == BookingStatus.BOOKED
-            and a.found.status == SessionStatus.PLANNED
-            and starts_at >= now
-        ):
-            s.upcoming += 1
-            upcoming[a.client_id] = min(upcoming.get(a.client_id, starts_at), starts_at)
+        elif a.status == BookingStatus.BOOKED and a.found.status == SessionStatus.PLANNED:
+            if starts_at is None:
+                s.upcoming += 1  # booked, the date still to be set
+            elif starts_at >= now:
+                s.upcoming += 1
+                upcoming[a.client_id] = min(upcoming.get(a.client_id, starts_at), starts_at)
 
     paid: dict[uuid.UUID, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
     for cid, currency, kind, total in await db.execute(
@@ -254,7 +260,7 @@ async def stats(db: AsyncSession, client_ids: list[uuid.UUID]) -> dict[uuid.UUID
         blocks[cid].add(enrollment_id)
 
     for cid, s in result.items():
-        s.regular = s.visits >= REGULAR_VISITS
+        s.regular = len(distinct.get(cid, ())) >= REGULAR_VISITS
         s.programs = programs.get(cid, [])
         s.first_visit = payments.local(first[cid]) if cid in first else None
         s.last_visit = payments.local(last[cid]) if cid in last else None
@@ -278,12 +284,16 @@ async def history(db: AsyncSession, client_id: uuid.UUID) -> list[Visit]:
     bookings = list({a.booking.id: a.booking for a in seen}.values())
     states = await payments.booking_states(db, bookings)
     moves = await move_counts(db, {b.id for b in bookings})
-    seen.sort(key=lambda a: as_utc(a.found.starts_at), reverse=True)
+    # Newest first; those whose date is still to be set on top
+    seen.sort(
+        key=lambda a: (a.found.starts_at is None, as_utc(a.found.starts_at) or dt.datetime.min),
+        reverse=True,
+    )
     return [
         Visit(
             booking_id=a.booking.id,
             session_id=a.found.id,
-            starts_at=payments.local(a.found.starts_at),
+            starts_at=payments.local(a.found.starts_at) if a.found.starts_at else None,
             program_id=a.program.id,
             program_name=a.program.name,
             program_kind=a.program.kind,

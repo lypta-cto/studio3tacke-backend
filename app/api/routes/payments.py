@@ -31,7 +31,8 @@ async def create_payment(
     payload: PaymentCreate, db: SessionDep, current_user: CurrentUser
 ) -> PaymentResult:
     """The amount is what is still due unless given; the cash jar, today and
-    the fitting income category unless others are named."""
+    the fitting income category unless others are named. More than is due
+    is kept, with a `warning`."""
     found = await service.target(db, **payload.model_dump(include=set(TARGETS)))
     entry = await service.record_payment(db, found, payload, current_user.id)
     return PaymentResult(
@@ -39,6 +40,7 @@ async def create_payment(
         target=found.kind,
         target_id=found.id,
         payment=await service.target_state(db, found),
+        warning=await service.overpaid(db, found),
     )
 
 

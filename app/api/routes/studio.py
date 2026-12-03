@@ -115,6 +115,11 @@ async def program_reads(db: SessionDep, programs: list[Program]) -> list[Program
     for program_id, starts_at, session_status in rows:
         starts_at = service.from_db(starts_at)
         counts[program_id]["session_count"] += 1
+        if starts_at is None:
+            # The date is still to be set: ahead, wherever it lands
+            if Status(session_status) == Status.PLANNED:
+                counts[program_id]["upcoming_count"] += 1
+            continue
         if starts_at >= now and Status(session_status) == Status.PLANNED:
             counts[program_id]["upcoming_count"] += 1
         elif starts_at < now:
@@ -229,8 +234,17 @@ async def sessions_between(
     program_id: uuid.UUID | None = None,
     session_status: Status | None = None,
     kind: ProgramKind | None = None,
+    scheduled: bool | None = None,
 ) -> list[ClassSession]:
-    query = select(ClassSession).order_by(ClassSession.starts_at, ClassSession.id)
+    """Oldest first, those still to schedule last. A range only holds dated
+    sessions; `scheduled` false lists only those whose date is to be set."""
+    query = select(ClassSession).order_by(
+        ClassSession.starts_at.is_(None), ClassSession.starts_at, ClassSession.created_at
+    )
+    if scheduled is True:
+        query = query.where(ClassSession.starts_at.is_not(None))
+    elif scheduled is False:
+        query = query.where(ClassSession.starts_at.is_(None))
     if start is not None or end is not None:
         begin, finish = service.day_range(start or dt.date(2000, 1, 1), end or dt.date(2100, 1, 1))
         query = query.where(ClassSession.starts_at >= begin, ClassSession.starts_at < finish)
@@ -257,6 +271,14 @@ async def read_overview(
     start, end = date_range(start, end, 7)
     reads = await service.session_reads(db, await sessions_between(db, start, end))
     live = [s for s in reads if s.status != Status.CANCELLED]
+    waiting = await service.session_reads(
+        db,
+        [
+            s
+            for s in await sessions_between(db, None, None, scheduled=False)
+            if s.status != Status.CANCELLED
+        ],
+    )
     return Overview(
         start=start,
         end=end,
@@ -265,6 +287,7 @@ async def read_overview(
         taken=sum(s.taken for s in live),
         capacity=sum(s.effective_capacity or 0 for s in live),
         unpaid=sum(s.unpaid for s in live),
+        to_schedule=waiting,
     )
 
 
@@ -276,11 +299,18 @@ async def list_sessions(
     program_id: uuid.UUID | None = None,
     session_status: Status | None = Query(default=None, alias="status"),
     kind: ProgramKind | None = None,
+    scheduled: bool | None = Query(
+        default=None,
+        description="false: only those whose date is to be set; true: only dated ones",
+    ),
 ) -> list[SessionRead]:
-    """Oldest first. Without a range, every session."""
+    """Oldest first, those still to schedule last. Without a range, every
+    session; a range holds only dated ones."""
     if start is not None and end is not None and end < start:
         raise unprocessable("The range ends before it starts")
-    sessions = await sessions_between(db, start, end, program_id, session_status, kind)
+    sessions = await sessions_between(
+        db, start, end, program_id, session_status, kind, scheduled=scheduled
+    )
     return await service.session_reads(db, sessions)
 
 
@@ -335,10 +365,10 @@ async def update_session(
 ) -> SessionDetail:
     found = await service.get_session(db, session_id)
     updates = payload.model_dump(exclude_unset=True)
-    no_empty(updates, ("program_id", "starts_at", "ends_at", "status"))
+    no_empty(updates, ("program_id", "status"))
 
+    program = await service.get_program(db, updates.get("program_id") or found.program_id)
     if "program_id" in updates and updates["program_id"] != found.program_id:
-        program = await service.get_program(db, updates["program_id"])
         if program.archived:
             raise unprocessable(f"{program.name} is archived")
         if await db.scalar(
@@ -353,22 +383,42 @@ async def update_session(
     ends_at = service.from_db(found.ends_at)
     new_start = starts_at
     if "starts_at" in updates:
-        new_start = service.from_wire(updates.pop("starts_at"))
-        if "ends_at" not in updates:
-            # Moved, not stretched: the end keeps the length
-            ends_at = new_start + (ends_at - starts_at)
+        given = updates.pop("starts_at")
+        new_start = None if given is None else service.from_wire(given)
+        if new_start is None:
+            ends_at = None  # back to "date to be set"
+            updates.pop("ends_at", None)
+        elif "ends_at" not in updates:
+            # Moved, not stretched: the end keeps the length; a first date
+            # gets the program's length
+            length = (
+                ends_at - starts_at
+                if starts_at is not None and ends_at is not None
+                else dt.timedelta(minutes=program.duration_minutes)
+            )
+            ends_at = new_start + length
     if "ends_at" in updates:
-        ends_at = service.from_wire(updates.pop("ends_at"))
+        given = updates.pop("ends_at")
+        if new_start is None and given is not None:
+            raise unprocessable("Set the start first — the date is still to be set")
+        ends_at = None if given is None else service.from_wire(given)
+    if new_start is not None and ends_at is None:
+        raise unprocessable("A session with a start has an end")
+    service.check_dated(program, new_start)
     service.check_times(new_start, ends_at)
 
+    cancelling = updates.get("status") == Status.CANCELLED and found.status != Status.CANCELLED
     await service.set_start(db, found, new_start)
     found.ends_at = ends_at
     for field, value in updates.items():
         setattr(found, field, value)
     if team_ids is not ...:
         await team_service.set_session_team(db, found.id, team_ids or [])
+    warning = await service.cancel_session(db, found) if cancelling else None
     await db.flush()
-    return await service.session_detail(db, found)
+    detail = await service.session_detail(db, found)
+    detail.warning = warning
+    return detail
 
 
 @router.delete("/sessions/{session_id}", response_model=MessageResponse, dependencies=[MemberOnly])
@@ -395,6 +445,8 @@ async def mark_everyone_attended(session_id: uuid.UUID, db: SessionDep) -> BulkR
     found = await service.get_session(db, session_id)
     if found.status == Status.CANCELLED:
         raise unprocessable("This session is cancelled")
+    if found.starts_at is None:
+        raise unprocessable("This session has no date yet — set it first")
     bookings = list(
         (
             await db.execute(
@@ -578,12 +630,19 @@ async def refund_booking(
 async def pay_booking(
     booking_id: uuid.UUID, payload: BookingPay, db: SessionDep, current_user: CurrentUser
 ) -> BookingResult:
-    """The first version's "mark paid": the income line for what is due,
-    on the session's day (see the service)."""
+    """The first version's "mark paid", a thin alias of `POST
+    /studio/payments`: the income line for what is due, today unless
+    another day (see the service)."""
     booking = await service.get_booking(db, booking_id)
     entry = await service.pay(db, booking, payload, current_user.id)
+    warning = (
+        await payments.overpaid(db, await payments.target(db, booking_id=booking.id))
+        if entry is not None
+        else None
+    )
     return BookingResult(
         booking=await service.booking_read(db, booking),
+        warning=warning,
         message="Added to Money" if entry is not None else None,
         entry=payments.brief(entry),
     )

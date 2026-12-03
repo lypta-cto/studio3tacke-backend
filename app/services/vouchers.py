@@ -6,6 +6,7 @@ the voucher, and no new money comes in.
 
 import datetime as dt
 import uuid
+from decimal import Decimal
 
 from fastapi import HTTPException, status
 from sqlalchemy import func, select
@@ -129,6 +130,8 @@ async def update(db: AsyncSession, voucher: Voucher, updates: dict) -> None:
     if "status" in updates and updates["status"] != voucher.status:
         if updates["status"] == VoucherStatus.REDEEMED:
             raise unprocessable("A voucher is used on a booking or a course block — redeem it")
+        if updates["status"] == VoucherStatus.REFUNDED:
+            raise unprocessable("A voucher is refunded by giving its money back (a refund)")
         if voucher.status == VoucherStatus.REDEEMED:
             raise unprocessable(f"Voucher {voucher.code} is used — take it off first")
     if updates.get("recipient_id") is not None:
@@ -166,6 +169,17 @@ async def redeem(
         )
     if voucher.status == VoucherStatus.EXPIRED:
         raise unprocessable(f"Voucher {voucher.code} has expired")
+    if voucher.status == VoucherStatus.REFUNDED:
+        raise unprocessable(f"Voucher {voucher.code} was refunded — it cannot be used")
+    # Only a voucher that was paid for covers a seat: otherwise the seat
+    # would be paid by nothing
+    payment = await payments.target_state(db, await payments.target(db, voucher_id=voucher.id))
+    if payment.status != "paid":
+        paid = payments.amount_text(Decimal(str(payment.paid)), voucher.currency)
+        value = payments.amount_text(voucher.value, voucher.currency)
+        raise unprocessable(
+            f"Voucher {voucher.code} is not paid yet ({paid} of {value}) — record its payment first"
+        )
 
     if booking is not None:
         if booking.status == BookingStatus.CANCELLED:

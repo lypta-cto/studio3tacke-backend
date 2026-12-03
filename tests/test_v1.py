@@ -91,8 +91,8 @@ async def test_a_group_booking_with_adult_and_child_prices_a_discount_and_a_paym
     assert four["booking"]["adult_price"] == 4000
     assert four["booking"]["discount_amount"] == 2000
     assert four["warning"] is None
-    # …and never above them
-    await post(
+    # …and above them it raises the price per seat
+    nina = await post(
         client,
         headers,
         f"/sessions/{found['id']}/bookings",
@@ -100,8 +100,9 @@ async def test_a_group_booking_with_adult_and_child_prices_a_discount_and_a_paym
         adults=1,
         total=5000,
         adult_price=4000,
-        expect=422,
     )
+    assert (nina["booking"]["adult_price"], nina["booking"]["total"]) == (5000, 5000)
+    assert nina["booking"]["discount_amount"] is None
     # Named people must fit the seats
     response = await client.post(
         f"{STUDIO}/sessions/{found['id']}/bookings",
@@ -113,7 +114,7 @@ async def test_a_group_booking_with_adult_and_child_prices_a_discount_and_a_paym
 
     # Over capacity is said, not refused
     over = await post(client, headers, f"/sessions/{found['id']}/bookings", name="Una", adults=2)
-    assert over["warning"] == "Over capacity: 11 people for 10 places"
+    assert over["warning"] == "Over capacity: 12 people for 10 places"
 
     # A part payment leaves the rest due
     part = await post(
@@ -368,9 +369,10 @@ async def test_a_course_block_counts_classes_used_and_left_with_a_make_up(client
     categories = await names_of(client, headers, "/money/categories")
     assert categories[result["entry"]["category_id"]] == "Course"
 
-    # The classes are on the roster, paid by the block
+    # The classes are on the roster, paid by the block (they carry its state)
     roster = await get(client, headers, f"/studio/sessions/{first['id']}")
-    assert {b["payment"]["status"] for b in roster["bookings"]} == {"in_block"}
+    assert {b["payment"]["status"] for b in roster["bookings"]} == {"paid"}
+    assert {b["payment"]["total"] for b in roster["bookings"]} == {16000}
     class_id = roster["bookings"][0]["id"]
     response = await client.post(f"{STUDIO}/bookings/{class_id}/pay", json={}, headers=headers)
     assert response.status_code == 422
@@ -563,6 +565,18 @@ async def test_a_voucher_is_income_when_sold_and_no_new_money_when_used(client, 
     assert course_voucher["value"] == 9000
     assert course_voucher["code"] == "V-2026-002"
     assert course_voucher["payment"]["status"] == "unpaid"
+    # Not paid for yet: it covers nothing
+    refused = await post(
+        client,
+        headers,
+        f"/vouchers/{course_voucher['id']}/redeem",
+        expect=422,
+        booking_id=second["id"],
+    )
+    assert refused["detail"] == (
+        "Voucher V-2026-002 is not paid yet (0 RSD of 9 000 RSD) — record its payment first"
+    )
+    await post(client, headers, "/payments", voucher_id=course_voucher["id"])
     redeemed = await post(
         client,
         headers,

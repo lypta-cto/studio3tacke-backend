@@ -59,7 +59,16 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   movements), income net of refunds, by category and by expense group,
   marketing, payouts per person; the year by month; `/money/balance` (where
   the money is on a day) and `/money/counts` (a counted jar: the difference
-  becomes a "Count difference" line). Rules and sums in
+  becomes a "Count difference" line pointing at the count — it moves the
+  balance and is **never income or expense**; `adjustments` in the sums).
+  Counts are **worked out again on every write**: a `before_flush` listener
+  notes the accounts whose lines or counts changed and a hook in
+  `BEFORE_COMMIT` (`app/core/database.py`, `finish()`) rewrites their
+  counts' expected / difference / line before the commit — a new route
+  needs nothing, but code that commits by hand must `await finish(db)`
+  first. A count's line is locked (only category, note, counterparty).
+  Bank and "other" accounts hold only their currency (a card charge in EUR:
+  `original_amount` / `original_currency`). Rules and sums in
   `app/services/money.py`; "today" is Belgrade's (`app/core/clock.py`).
 - **team** — Milica, Tijana, Stefan (`/team`, seeded): who ran a session
   (`studio_session_team`, many-to-many) and who a payout went to. Profiles,
@@ -70,14 +79,19 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   `classes_per_block`), sessions (`studio_sessions`, model `ClassSession`;
   stored in UTC, sent and read on Belgrade's clock; `sessions/series` makes a
   course's weeks at once; moving one with people on it keeps
-  `rescheduled_from`), clients (people and companies; profiles, never
+  `rescheduled_from`; `starts_at` null = "date to be set", never for a
+  course; cancelling one cancels its booked bookings and warns about the
+  money on them), clients (people and companies; profiles, never
   accounts; stats worked out on every read), bookings (a payer, seats for
   adults and children, named attendees, prices, a discount and a total;
   moved with history, cancelled in part with a refund). **Paid is never
   stored**: it is the sum of the Money lines pointing at the thing, net of
-  refunds, plus vouchers redeemed on it (`app/services/payments.py`). The
-  first version's `/bookings/{id}/pay` still writes the line. Over capacity
-  warns, never blocks. Rules in `app/services/studio.py` (the database
+  refunds, plus vouchers redeemed on it (`app/services/payments.py`); a
+  course class shows its block's state; `no_price` when there is no total.
+  The first version's `/bookings/{id}/pay` is a thin alias of
+  `/studio/payments` (dated today). Over capacity and overpaying warn
+  (`warning` on the result), never block. A total above the seats raises the
+  seat price. Rules in `app/services/studio.py` (the database
   session is `db` there: "session" is a class session) and
   `app/services/clients.py`.
 - **courses** — course blocks (`/studio/enrollments`): N classes (4 by
@@ -88,7 +102,8 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   the orderer's booking + advances in one request; costs are expenses
   pointing at the session; result = paid − costs (`app/services/events.py`).
 - **sales** — vouchers (`/studio/vouchers`: sold = income, redeemed = no new
-  money), sales points (the studio + shops), products and sales
+  money; only a paid one is redeemable; refunded in full = `refunded`;
+  cancelling the booking or block frees it), sales points (the studio + shops), products and sales
   (`/studio/sales`: a piece, or a service such as kiln firing)
   (`app/services/vouchers.py`, `app/services/sales.py`).
 - **payments** — `POST /studio/payments` and `POST /studio/refunds`: money

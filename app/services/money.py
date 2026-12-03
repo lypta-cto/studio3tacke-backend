@@ -8,6 +8,11 @@ Every sum is per currency; nothing is ever converted.
 Two books share the accounts. Balances are physical (the jar holds both
 books' money); income, expenses and the result are per book — the studio's
 unless asked otherwise. A refund is money out that reduces income.
+
+A count's difference (an adjustment line, `count_id` set) moves the balance
+but is neither income nor expense: her history starts at zero and is
+incomplete, so the first count corrects it — it must not read as profit or
+loss. The month shows them on their own ("Count differences").
 """
 
 import datetime as dt
@@ -16,9 +21,11 @@ from collections import defaultdict
 from decimal import Decimal
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, event, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, attributes
 
+from app.core.database import BEFORE_COMMIT
 from app.models.money import (
     AccountKind,
     Book,
@@ -107,6 +114,13 @@ ADJUSTMENT_CATEGORY = "Count difference"
 # Links that say what an income line or a refund pays for
 PAYMENT_LINKS = ("booking_id", "enrollment_id", "voucher_id", "sale_id")
 
+# Accounts that hold one currency: a card charge in EUR leaves RSD on the
+# bank account. Cash (the jar, a wallet) can hold a 50 EUR note.
+ONE_CURRENCY = (AccountKind.BANK, AccountKind.OTHER)
+
+# What a count's line may change: what it was, in her words
+COUNT_LINE_EDITABLE = ("category_id", "note", "counterparty")
+
 
 def unprocessable(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
@@ -181,27 +195,43 @@ async def ensure_categories(session: AsyncSession) -> None:
 async def find_category(
     session: AsyncSession, direction: Direction, names: list[str]
 ) -> MoneyCategory:
-    """The first of `names` (by name without its hint, not archived) in that
-    direction; "Other income" / "Other expense"; then the first one in use.
-    Renaming a category in Money settings falls back instead of failing."""
+    """The first of `names` (by name without its hint) in that direction —
+    "Other income" / "Other expense" when none is given. When it is not
+    there (renamed, deleted) the default of that name is made again, and an
+    archived one is brought back: a payment never lands in some other
+    category without her knowing."""
     await ensure_categories(session)
-    active = list(
+    every = list(
         (
             await session.execute(
                 select(MoneyCategory)
-                .where(MoneyCategory.direction == direction, MoneyCategory.archived.is_(False))
-                .order_by(MoneyCategory.sort_order, MoneyCategory.name)
+                .where(MoneyCategory.direction == direction)
+                .order_by(MoneyCategory.archived, MoneyCategory.sort_order, MoneyCategory.name)
             )
         ).scalars()
     )
-    by_name = {base_name(c.name): c for c in active}
-    other = "other income" if direction == Direction.INCOME else "other expense"
-    for name in [*names, other]:
-        if base_name(name) in by_name:
-            return by_name[base_name(name)]
-    if active:
-        return active[0]
-    raise unprocessable(f"There is no {direction.value} category in Money for this line")
+    other = "Other income" if direction == Direction.INCOME else "Other expense"
+    wanted = names or [other]
+    active = {base_name(c.name): c for c in every if not c.archived}
+    for name in wanted:
+        if base_name(name) in active:
+            return active[base_name(name)]
+    name = wanted[0]
+    for category in every:
+        if base_name(category.name) == base_name(name):
+            category.archived = False
+            return category
+    defaults = {base_name(row[0]): row for row in DEFAULT_CATEGORIES[direction]}
+    full, icon, color, group = defaults.get(base_name(name), (name, None, None, None))
+    if direction == Direction.EXPENSE and group is None:
+        group = ExpenseGroup.OTHER
+    last = max((c.sort_order for c in every), default=0)
+    category = MoneyCategory(
+        name=full, direction=direction, icon=icon, color=color, group=group, sort_order=last + 1
+    )
+    session.add(category)
+    await session.flush()
+    return category
 
 
 async def default_account(session: AsyncSession) -> MoneyAccount:
@@ -353,6 +383,13 @@ async def _check_entry(
     if entry.currency is None:
         entry.currency = account.currency
 
+    if (entry.original_amount is None) != (entry.original_currency is None):
+        raise unprocessable("Give the original amount together with its currency")
+    if entry.original_currency is not None and entry.original_currency == entry.currency:
+        raise unprocessable(
+            f"The original amount is for a charge in another currency than {entry.currency}"
+        )
+
     accounts = [account]
 
     if entry.kind == EntryKind.TRANSFER:
@@ -396,6 +433,20 @@ async def _check_entry(
         if category.archived and (creating or "category_id" in touched):
             raise unprocessable(f"{category.name} is archived")
 
+    # A bank account holds its own currency: a card charge in EUR took RSD
+    # off it. Checked when the money changes, so old lines can still be
+    # explained.
+    moved = creating or bool(
+        touched & {"account_id", "to_account_id", "currency", "amount", "kind"}
+    )
+    for each in accounts:
+        if moved and each.kind in ONE_CURRENCY and entry.currency != each.currency:
+            raise unprocessable(
+                f"{each.name} holds {each.currency} — enter the {each.currency} that left "
+                f"it as the amount, and the {_plain(entry.amount)} {entry.currency} as the "
+                "original amount"
+            )
+
     await _check_links(session, entry)
 
     if entry.kind != EntryKind.INCOME:
@@ -407,6 +458,48 @@ async def _check_entry(
                 f"The book of {each.name} opens on {each.opening_date.isoformat()} — "
                 "move its opening date back in Money settings to enter older lines"
             )
+
+
+def _plain(amount: Decimal | None) -> str:
+    """ "40", "12 500", "3.50" — as she would write it."""
+    if amount is None:
+        return ""
+    text = f"{amount:,.2f}".replace(",", " ")
+    return text[:-3] if text.endswith(".00") else text
+
+
+LINKED = {
+    "booking_id": (Booking, "booking"),
+    "enrollment_id": (Enrollment, "course block"),
+    "voucher_id": (Voucher, "voucher"),
+    "sale_id": (Sale, "sale"),
+}
+
+
+async def paid_for(
+    session: AsyncSession,
+    link: str,
+    target_id: uuid.UUID,
+    currency: str,
+    except_id: uuid.UUID | None = None,
+) -> Decimal:
+    """Income less refunds pointing at one thing, in its currency."""
+    column = getattr(MoneyEntry, link)
+    query = (
+        select(MoneyEntry.kind, func.sum(MoneyEntry.amount))
+        .where(
+            column == target_id,
+            MoneyEntry.currency == currency,
+            MoneyEntry.kind.in_([EntryKind.INCOME, EntryKind.REFUND]),
+        )
+        .group_by(MoneyEntry.kind)
+    )
+    if except_id is not None:
+        query = query.where(MoneyEntry.id != except_id)
+    paid = ZERO
+    for kind, total in await session.execute(query):
+        paid += Decimal(total or 0) * (1 if EntryKind(kind) == EntryKind.INCOME else -1)
+    return paid
 
 
 async def _check_links(session: AsyncSession, entry: MoneyEntry) -> None:
@@ -429,10 +522,6 @@ async def _check_links(session: AsyncSession, entry: MoneyEntry) -> None:
         raise unprocessable("Only an expense is paid out to the team")
 
     for name, model, what in (
-        ("booking_id", Booking, "booking"),
-        ("enrollment_id", Enrollment, "course block"),
-        ("voucher_id", Voucher, "voucher"),
-        ("sale_id", Sale, "sale"),
         ("session_id", ClassSession, "session"),
         ("client_id", Client, "client"),
         ("team_member_id", TeamMember, "team member"),
@@ -440,6 +529,27 @@ async def _check_links(session: AsyncSession, entry: MoneyEntry) -> None:
         value = getattr(entry, name)
         if value is not None and await session.get(model, value) is None:
             raise unprocessable(f"That {what} does not exist")
+
+    if not links:
+        return
+    [link] = links
+    model, what = LINKED[link]
+    target = await session.get(model, getattr(entry, link))
+    if target is None:
+        raise unprocessable(f"That {what} does not exist")
+    if entry.book != Book.STUDIO:
+        raise unprocessable(f"A payment for a {what} is in the studio's book")
+    if link == "booking_id" and target.enrollment_id is not None:
+        raise unprocessable("This class is paid with its course block — put the line on the block")
+    if entry.currency != target.currency:
+        raise unprocessable(f"This {what} is in {target.currency} — so is its money")
+    if entry.kind == EntryKind.REFUND:
+        paid = await paid_for(session, link, target.id, target.currency, except_id=entry.id)
+        if entry.amount > paid:
+            raise unprocessable(
+                f"{_plain(paid)} {target.currency} was paid for this {what} — "
+                "at most that can go back"
+            )
 
 
 # --- Search -----------------------------------------------------------------
@@ -456,8 +566,12 @@ def entry_filters(
     client_id: uuid.UUID | None = None,
     session_id: uuid.UUID | None = None,
     team_member_id: uuid.UUID | None = None,
+    group: ExpenseGroup | None = None,
+    adjustments: bool | None = None,
 ) -> list:
-    """`book`: that book's lines, and every transfer (they belong to no book)."""
+    """`book`: that book's lines, and every transfer (they belong to no book).
+    `group`: lines in that expense group's categories. `adjustments`: only
+    count differences (true), none of them (false), or both (null)."""
     filters = []
     if start is not None:
         filters.append(MoneyEntry.date >= start)
@@ -479,6 +593,14 @@ def entry_filters(
         filters.append(MoneyEntry.session_id == session_id)
     if team_member_id is not None:
         filters.append(MoneyEntry.team_member_id == team_member_id)
+    if group is not None:
+        filters.append(
+            MoneyEntry.category_id.in_(select(MoneyCategory.id).where(MoneyCategory.group == group))
+        )
+    if adjustments is True:
+        filters.append(MoneyEntry.count_id.is_not(None))
+    elif adjustments is False:
+        filters.append(MoneyEntry.count_id.is_(None))
     if q and q.strip():
         pattern = f"%{q.strip().lower()}%"
         filters.append(
@@ -538,25 +660,32 @@ async def movements(
     """Per (account, currency): income, refunds, expense, transfers out and
     in, for entries dated in [start, end) — from the very beginning when no
     start. With a book, what the other book's lines moved is `other_books`
-    (signed) instead."""
+    (signed) instead. Count differences are `adjustments` (signed), whatever
+    their book: they correct the physical balance."""
     sums: Movements = defaultdict(lambda: defaultdict(Decimal))
 
+    adjustment = case((MoneyEntry.count_id.is_(None), 0), else_=1)
     outgoing = (
         select(
             MoneyEntry.account_id,
             MoneyEntry.currency,
             MoneyEntry.kind,
             MoneyEntry.book,
+            adjustment,
             func.sum(MoneyEntry.amount),
         )
         .where(*entry_filters(start, end))
-        .group_by(MoneyEntry.account_id, MoneyEntry.currency, MoneyEntry.kind, MoneyEntry.book)
+        .group_by(
+            MoneyEntry.account_id, MoneyEntry.currency, MoneyEntry.kind, MoneyEntry.book, adjustment
+        )
     )
-    for account_id, currency, kind, entry_book, total in await session.execute(outgoing):
+    for account_id, currency, kind, entry_book, is_count, total in await session.execute(outgoing):
         kind = EntryKind(kind)
         total = Decimal(total or 0)
         bucket = sums[(account_id, currency)]
-        if kind == EntryKind.TRANSFER:
+        if is_count:
+            bucket["adjustments"] += total if kind == EntryKind.INCOME else -total
+        elif kind == EntryKind.TRANSFER:
             bucket["transfers_out"] += total
         elif book is not None and Book(entry_book) != book:
             bucket["other_books"] += total if kind == EntryKind.INCOME else -total
@@ -592,6 +721,7 @@ def net_of(sums: dict[str, Decimal]) -> Decimal:
         + sums["transfers_in"]
         - sums["transfers_out"]
         + sums["other_books"]
+        + sums["adjustments"]
     )
 
 
@@ -659,6 +789,7 @@ async def month_summary(
                     transfers_in=float(now["transfers_in"]),
                     transfers_out=float(now["transfers_out"]),
                     other_books=float(now["other_books"]),
+                    adjustments=float(now["adjustments"]),
                     closing=float(closing),
                 )
             )
@@ -668,10 +799,12 @@ async def month_summary(
             bucket["refunds"] += now["refunds"]
             bucket["expense"] += now["expense"]
             bucket["other_books"] += now["other_books"]
+            bucket["adjustments"] += now["adjustments"]
             bucket["closing"] += closing
 
+    # The book's own income and expenses: no transfers, no count differences
     in_book = [
-        *entry_filters(start, end),
+        *entry_filters(start, end, adjustments=False),
         MoneyEntry.kind != EntryKind.TRANSFER,
         MoneyEntry.book == book,
     ]
@@ -810,16 +943,11 @@ async def month_summary(
         ),
     )
 
-    # --- Count differences, to explain
-    adjustments = await session.execute(
-        select(MoneyEntry.currency, MoneyEntry.kind, func.sum(MoneyEntry.amount))
-        .where(*in_book, MoneyEntry.count_id.is_not(None))
-        .group_by(MoneyEntry.currency, MoneyEntry.kind)
-    )
-    adjusted: dict[str, Decimal] = defaultdict(Decimal)
-    for currency, kind, total in adjustments:
-        sign = 1 if EntryKind(kind) == EntryKind.INCOME else -1
-        adjusted[currency] += sign * Decimal(total or 0)
+    # --- What the team took out: profit split and wages
+    paid_out: dict[str, Decimal] = defaultdict(Decimal)
+    for row in groups:
+        if row.group == ExpenseGroup.PAYOUTS:
+            paid_out[row.currency] += Decimal(str(row.amount))
 
     # --- Owed an invoice
     invoices = await session.execute(
@@ -851,8 +979,10 @@ async def month_summary(
                 refunds=float(sums["refunds"]),
                 expense=float(sums["expense"]),
                 net=float(sums["income"] - sums["expense"]),
+                payouts=float(paid_out[currency]),
+                net_before_payouts=float(sums["income"] - sums["expense"] + paid_out[currency]),
                 other_books=float(sums["other_books"]),
-                adjustments=float(adjusted.get(currency, ZERO)),
+                adjustments=float(sums["adjustments"]),
                 closing=float(sums["closing"]),
             )
             for currency, sums in sorted(totals.items(), key=_rsd_first)
@@ -871,28 +1001,49 @@ async def month_summary(
 
 async def year_summary(session: AsyncSession, year: int, book: Book = Book.STUDIO) -> YearSummary:
     """Twelve months of income (net of refunds), expenses and net, per
-    currency, in one book. Transfers are not income or expense."""
+    currency, in one book — with what was paid out to the team and the net
+    before it. Transfers are not income or expense; count differences are
+    shown on their own (every book: they correct the physical balance)."""
     start, end = dt.date(year, 1, 1), dt.date(year + 1, 1, 1)
+    is_payout = case((MoneyCategory.group == ExpenseGroup.PAYOUTS, 1), else_=0)
     result = await session.execute(
-        select(MoneyEntry.date, MoneyEntry.kind, MoneyEntry.currency, func.sum(MoneyEntry.amount))
+        select(
+            MoneyEntry.date,
+            MoneyEntry.kind,
+            MoneyEntry.currency,
+            is_payout,
+            func.sum(MoneyEntry.amount),
+        )
+        .outerjoin(MoneyCategory, MoneyCategory.id == MoneyEntry.category_id)
         .where(
-            *entry_filters(start, end),
+            *entry_filters(start, end, adjustments=False),
             MoneyEntry.kind != EntryKind.TRANSFER,
             MoneyEntry.book == book,
         )
-        .group_by(MoneyEntry.date, MoneyEntry.kind, MoneyEntry.currency)
+        .group_by(MoneyEntry.date, MoneyEntry.kind, MoneyEntry.currency, is_payout)
     )
 
     months: dict[int, dict[str, dict[str, Decimal]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(Decimal))
     )
-    for day, kind, currency, total in result:
+    for day, kind, currency, payout, total in result:
         kind = EntryKind(kind)
         total = Decimal(total or 0)
         if kind == EntryKind.REFUND:
             months[day.month][currency]["income"] -= total
         else:
             months[day.month][currency][kind.value] += total
+            if kind == EntryKind.EXPENSE and payout:
+                months[day.month][currency]["payouts"] += total
+
+    counted = await session.execute(
+        select(MoneyEntry.date, MoneyEntry.kind, MoneyEntry.currency, func.sum(MoneyEntry.amount))
+        .where(*entry_filters(start, end, adjustments=True))
+        .group_by(MoneyEntry.date, MoneyEntry.kind, MoneyEntry.currency)
+    )
+    for day, kind, currency, total in counted:
+        sign = 1 if EntryKind(kind) == EntryKind.INCOME else -1
+        months[day.month][currency]["adjustments"] += sign * Decimal(total or 0)
 
     def flows(by_currency: dict[str, dict[str, Decimal]]) -> list[FlowTotals]:
         return [
@@ -901,6 +1052,9 @@ async def year_summary(session: AsyncSession, year: int, book: Book = Book.STUDI
                 income=float(sums["income"]),
                 expense=float(sums["expense"]),
                 net=float(sums["income"] - sums["expense"]),
+                payouts=float(sums["payouts"]),
+                net_before_payouts=float(sums["income"] - sums["expense"] + sums["payouts"]),
+                adjustments=float(sums["adjustments"]),
             )
             for currency, sums in sorted(by_currency.items(), key=_rsd_first)
         ]
@@ -1066,11 +1220,11 @@ async def record_count(
     note: str | None,
     user_id: uuid.UUID | None,
 ) -> MoneyCount:
-    """She counted the jar: the book expected what the account held at the
-    end of that day; the difference is written as a "Count difference" line
-    on that day, in the studio's book, pointing at the count — income when
-    more was there, an expense when less. She can explain it later (edit the
-    line, or add the missing ones and count again)."""
+    """She counted the jar: the balance was `counted` at the end of that day.
+    The book's figure then is `expected`; the difference is a "Count
+    difference" line on that day, pointing at the count — more there, or
+    less. Not income, not expense: it corrects the balance. Entered in any
+    order: every count of the account is worked out again (`recount`)."""
     if account.archived:
         raise unprocessable(f"{account.name} is archived")
     if day < account.opening_date:
@@ -1078,44 +1232,194 @@ async def record_count(
             f"The book of {account.name} opens on {account.opening_date.isoformat()} — "
             "a count before that has nothing to compare with"
         )
-    expected = (await balances_on(session, day)).get((account.id, currency), ZERO)
+    if account.kind in ONE_CURRENCY and currency != account.currency:
+        raise unprocessable(f"{account.name} holds {account.currency} — count it in that")
     count = MoneyCount(
         account_id=account.id,
         date=day,
         currency=currency,
         counted=counted,
-        expected=expected,
+        expected=ZERO,
         note=note,
         created_by_id=user_id,
     )
     session.add(count)
     await session.flush()
-
-    difference = counted - expected
-    if difference:
-        direction = Direction.INCOME if difference > 0 else Direction.EXPENSE
-        category = await adjustment_category(session, direction)
-        entry = MoneyEntry(
-            date=day,
-            kind=EntryKind(direction.value),
-            amount=abs(difference),
-            currency=currency,
-            account_id=account.id,
-            category_id=category.id,
-            book=Book.STUDIO,
-            count_id=count.id,
-            note=(
-                f"Count: {counted:,.0f} counted, {expected:,.0f} expected"
-                + (f" · {note}" if note else "")
-            ),
-            created_by_id=user_id,
-        )
-        await apply_rules(
-            session,
-            entry,
-            {"date", "kind", "amount", "currency", "account_id", "category_id"},
-            creating=True,
-        )
-        session.add(entry)
-        await session.flush()
+    await recount(session, account.id)
     return count
+
+
+# --- Counts follow the lines they count ------------------------------------------
+#
+# A count says "the balance was X at the end of that day". What the book
+# expected then depends on every line up to that day and on the counts
+# before it, so a line typed later for an earlier day — or a count entered
+# for a day before another — changes the counts after it. Rather than trust
+# every write path to remember, a flush notes the accounts whose lines
+# changed, and before the request commits their counts are worked out again.
+
+RECOUNT = "money_recount"  # session.info: accounts whose counts are to be redone
+RECOUNTING = "money_recounting"  # set while `recount` writes, so it is not noted
+
+
+def _accounts_of(entry: MoneyEntry) -> set[uuid.UUID]:
+    found = {entry.account_id, entry.to_account_id}
+    for name in ("account_id", "to_account_id"):
+        found.update(attributes.get_history(entry, name).deleted or ())
+    return {account_id for account_id in found if account_id is not None}
+
+
+@event.listens_for(Session, "before_flush")
+def _note_changes(session: Session, _context, _instances) -> None:
+    if session.info.get(RECOUNTING):
+        return
+    pending: set[uuid.UUID] = session.info.setdefault(RECOUNT, set())
+    for obj in (*session.new, *session.dirty, *session.deleted):
+        if isinstance(obj, MoneyEntry) and obj.count_id is None:
+            pending |= _accounts_of(obj)
+        elif isinstance(obj, MoneyCount) and obj.account_id is not None:
+            pending.add(obj.account_id)
+        elif isinstance(obj, MoneyAccount) and obj.id is not None and obj not in session.new:
+            pending.add(obj.id)
+
+
+async def recount_pending(session: AsyncSession) -> None:
+    """Before a commit: the counts of every account whose lines changed."""
+    await session.flush()
+    pending = session.info.pop(RECOUNT, set())
+    for account_id in pending:
+        if await session.scalar(
+            select(MoneyCount.id).where(MoneyCount.account_id == account_id).limit(1)
+        ):
+            await recount(session, account_id)
+
+
+def _signed(kind: EntryKind, amount: Decimal, account_id, to_account_id, mine) -> Decimal:
+    """What a line did to account `mine`."""
+    if kind == EntryKind.TRANSFER:
+        return amount if to_account_id == mine else -amount if account_id == mine else ZERO
+    return amount if kind == EntryKind.INCOME else -amount
+
+
+async def recount(session: AsyncSession, account_id: uuid.UUID) -> None:
+    """Every count of the account, oldest first: expected = the opening
+    balance + every line up to the end of its day (count lines left out) +
+    the differences of the counts before it; the difference is counted −
+    expected, and its line is written, changed or removed to match."""
+    account = await session.get(MoneyAccount, account_id)
+    if account is None:
+        return
+    counts = list(
+        (
+            await session.execute(
+                select(MoneyCount)
+                .where(MoneyCount.account_id == account_id)
+                .order_by(MoneyCount.date, MoneyCount.created_at, MoneyCount.id)
+            )
+        ).scalars()
+    )
+    if not counts:
+        return
+    lines = {
+        line.count_id: line
+        for line in (
+            await session.execute(
+                select(MoneyEntry).where(MoneyEntry.count_id.in_([c.id for c in counts]))
+            )
+        ).scalars()
+    }
+    session.info[RECOUNTING] = True
+    try:
+        by_currency: dict[str, list[MoneyCount]] = defaultdict(list)
+        for count in counts:
+            by_currency[count.currency].append(count)
+        for currency, mine in by_currency.items():
+            rows = sorted(
+                await session.execute(
+                    select(
+                        MoneyEntry.date,
+                        MoneyEntry.kind,
+                        MoneyEntry.amount,
+                        MoneyEntry.account_id,
+                        MoneyEntry.to_account_id,
+                    ).where(
+                        MoneyEntry.currency == currency,
+                        MoneyEntry.count_id.is_(None),
+                        MoneyEntry.date <= mine[-1].date,
+                        or_(
+                            MoneyEntry.account_id == account_id,
+                            MoneyEntry.to_account_id == account_id,
+                        ),
+                    )
+                ),
+                key=lambda row: row[0],
+            )
+            position, raw, earlier = 0, ZERO, ZERO
+            for count in mine:
+                while position < len(rows) and rows[position][0] <= count.date:
+                    day, kind, amount, source, target = rows[position]
+                    raw += _signed(EntryKind(kind), Decimal(amount), source, target, account_id)
+                    position += 1
+                opening = (
+                    account.opening_balance
+                    if currency == account.currency and account.opening_date <= count.date
+                    else ZERO
+                )
+                expected = opening + raw + earlier
+                difference = count.counted - expected
+                count.expected = expected
+                await _count_line(session, account, count, difference, lines.get(count.id))
+                earlier += difference
+        await session.flush()
+    finally:
+        session.info.pop(RECOUNTING, None)
+
+
+async def _count_line(
+    session: AsyncSession,
+    account: MoneyAccount,
+    count: MoneyCount,
+    difference: Decimal,
+    line: MoneyEntry | None,
+) -> None:
+    """The count's line follows its difference. Her category and note stay
+    (they explain it) unless the difference changed sides."""
+    if not difference:
+        if line is not None:
+            await session.delete(line)
+        return
+    direction = Direction.INCOME if difference > 0 else Direction.EXPENSE
+    note = f"Count: {_plain(count.counted)} counted, {_plain(count.expected)} expected" + (
+        f" · {count.note}" if count.note else ""
+    )
+    if line is None:
+        category = await adjustment_category(session, direction)
+        session.add(
+            MoneyEntry(
+                date=count.date,
+                kind=EntryKind(direction.value),
+                amount=abs(difference),
+                currency=count.currency,
+                account_id=account.id,
+                category_id=category.id,
+                book=Book.STUDIO,
+                count_id=count.id,
+                note=note,
+                needs_invoice=False,
+                created_by_id=count.created_by_id,
+            )
+        )
+        return
+    if line.kind != EntryKind(direction.value):
+        line.kind = EntryKind(direction.value)
+        line.category_id = (await adjustment_category(session, direction)).id
+    line.amount = abs(difference)
+    line.date = count.date
+    line.currency = count.currency
+    line.account_id = account.id
+    line.book = Book.STUDIO
+    if line.note is None or line.note.startswith("Count: "):
+        line.note = note
+
+
+BEFORE_COMMIT.append(recount_pending)

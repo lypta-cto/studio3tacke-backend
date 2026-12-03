@@ -244,4 +244,5 @@ class SaleRead(BaseModel):
 
 class SaleResult(BaseModel):
     sale: SaleRead
+    warning: str | None = None
     entry: EntryBrief | None = None

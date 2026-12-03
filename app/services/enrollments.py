@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
 from app.models.money import MoneyEntry
+from app.models.sales import Voucher
 from app.models.studio import (
     Booking,
     BookingStatus,
@@ -40,6 +41,7 @@ from app.schemas.studio import (
     EnrollmentMemberRead,
     EnrollmentRead,
     EntryBrief,
+    MembersIn,
     ProgramBrief,
     VoucherBrief,
 )
@@ -70,9 +72,16 @@ async def member_ids(db: AsyncSession, block_id: uuid.UUID) -> list[uuid.UUID]:
 
 
 def recompute(block: Enrollment, members: int, given_total: Decimal | None = None) -> None:
+    """Price × members − discount. A total below that is the discount (a
+    family price); above it, the price per member rises to total ÷ members."""
     base = None if block.price is None else block.price * members
     lump = block.price is None and (given_total is not None or block.total is not None)
-    studio_service.apply_discount(block, base, given_total, lump_sum=lump)
+
+    def raise_price(total: Decimal) -> Decimal:
+        block.price = studio_service.per_seat(total, members)
+        return block.price * members
+
+    studio_service.apply_discount(block, base, given_total, lump_sum=lump, raise_price=raise_price)
 
 
 async def sessions_for(
@@ -192,9 +201,9 @@ async def create(
 
     entry = None
     if payload.payment is not None:
-        entry = await payments.record_payment(
-            db, await payments.target(db, enrollment_id=block.id), payload.payment, user_id
-        )
+        target = await payments.target(db, enrollment_id=block.id)
+        entry = await payments.record_payment(db, target, payload.payment, user_id)
+        warnings.append(await payments.overpaid(db, target))
     return block, entry, "; ".join(w for w in warnings if w) or None
 
 
@@ -238,6 +247,69 @@ async def add_class(db: AsyncSession, block: Enrollment, payload: ClassIn) -> Bo
     db.add(booking)
     await db.flush()
     return booking
+
+
+async def add_members(db: AsyncSession, block: Enrollment, payload: MembersIn) -> None:
+    """More people on the block, booked on the sessions named or on the
+    block's classes still ahead; the total follows (price per member)."""
+    if block.status != EnrollmentStatus.ACTIVE:
+        raise unprocessable(f"This block is {block.status.value}")
+    program = await studio_service.get_program(db, block.program_id)
+    existing = await member_ids(db, block.id)
+    added: list[Client] = []
+    for ref in payload.members:
+        member = await client_service.resolve(db, ref, "who joins the block")
+        if member.id in existing or member.id in {m.id for m in added}:
+            raise studio_service.conflict(f"{member.name} is already on this block")
+        added.append(member)
+    if payload.session_ids:
+        chosen, _ = await sessions_for(
+            db, program, block.classes_per_block, None, payload.session_ids
+        )
+    else:
+        chosen = list(
+            (
+                await db.execute(
+                    select(ClassSession)
+                    .where(
+                        ClassSession.id.in_(
+                            select(Booking.session_id).where(
+                                Booking.enrollment_id == block.id,
+                                Booking.status == BookingStatus.BOOKED,
+                            )
+                        ),
+                        ClassSession.status != SessionStatus.CANCELLED,
+                    )
+                    .order_by(ClassSession.starts_at)
+                    .limit(block.classes_per_block)
+                )
+            ).scalars()
+        )
+    for member in added:
+        db.add(EnrollmentMember(enrollment_id=block.id, client_id=member.id))
+        for found in chosen:
+            await studio_service.check_free(db, found.id, member)
+            db.add(class_booking(block, member.id, found, makeup=False))
+    recompute(block, len(existing) + len(added))
+    await db.flush()
+
+
+async def cancel_block(db: AsyncSession, block: Enrollment) -> None:
+    """The block is off: its classes still ahead are cancelled and a voucher
+    used on it is free again."""
+    for booking in (
+        await db.execute(
+            select(Booking).where(
+                Booking.enrollment_id == block.id, Booking.status == BookingStatus.BOOKED
+            )
+        )
+    ).scalars():
+        booking.status = BookingStatus.CANCELLED
+    for voucher in (
+        await db.execute(select(Voucher).where(Voucher.redeemed_enrollment_id == block.id))
+    ).scalars():
+        await voucher_service.unredeem(db, voucher)
+    await db.flush()
 
 
 async def enrollment_reads(db: AsyncSession, blocks: list[Enrollment]) -> list[EnrollmentRead]:
