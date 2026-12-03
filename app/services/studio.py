@@ -34,6 +34,7 @@ from app.models.studio import (
     BookingStatus,
     ClassSession,
     Client,
+    ClientKind,
     Program,
     ProgramKind,
     SessionStatus,
@@ -358,6 +359,14 @@ def effective_capacity(found: ClassSession, program: Program) -> int | None:
     return found.capacity if found.capacity is not None else program.capacity
 
 
+def length_of(found: ClassSession, program: Program) -> int:
+    """In minutes: end − start; while the date is to be set, the length
+    planned for it, or the program's."""
+    if found.starts_at is not None and found.ends_at is not None:
+        return int((from_db(found.ends_at) - from_db(found.starts_at)).total_seconds() // 60)
+    return found.duration_minutes or program.duration_minutes
+
+
 async def session_reads(db: AsyncSession, sessions: list[ClassSession]) -> list[SessionRead]:
     """Sessions with their program, their team and their counts: people
     (seats of every booking not cancelled), attended, no-shows, bookings,
@@ -407,6 +416,7 @@ async def session_reads(db: AsyncSession, sessions: list[ClassSession]) -> list[
                 title=found.title,
                 starts_at=local(found.starts_at),
                 ends_at=local(found.ends_at),
+                duration_minutes=length_of(found, program),
                 rescheduled_from=local(found.rescheduled_from) if found.rescheduled_from else None,
                 capacity=found.capacity,
                 effective_capacity=effective_capacity(found, program),
@@ -590,6 +600,7 @@ async def booking_reads(db: AsyncSession, bookings: list[Booking]) -> list[Booki
                 total=number(b.total),
                 currency=b.currency,
                 marked_paid=b.marked_paid,
+                needs_invoice=invoice_needed(b, payer),
                 payment=payment,
                 paid=payments.settled(payment),
                 money_entry_id=income[0].id if income else None,
@@ -628,6 +639,13 @@ async def booking_reads(db: AsyncSession, bookings: list[Booking]) -> list[Booki
             )
         )
     return reads
+
+
+def invoice_needed(booking: Booking, payer: Client) -> bool:
+    """As set on the booking, or when the payer is a company."""
+    if booking.needs_invoice is not None:
+        return booking.needs_invoice
+    return payer.kind == ClientKind.COMPANY
 
 
 async def booking_read(db: AsyncSession, booking: Booking) -> BookingRead:
@@ -1000,7 +1018,9 @@ async def new_session(
     duration = fields.pop("duration_minutes", None) or program.duration_minutes
     check_dated(program, starts_at)
     if starts_at is None:
-        ends_at = None  # the date is to be set, and its length with it
+        ends_at = None  # the date is to be set; its length is kept apart
+        if duration != program.duration_minutes:
+            fields["duration_minutes"] = duration
     else:
         starts_at = from_wire(starts_at)
         ends_at = (
@@ -1015,3 +1035,108 @@ async def new_session(
     if team_ids:
         await team_service.set_session_team(db, found.id, team_ids)
     return found
+
+
+async def update_session(db: AsyncSession, found: ClassSession, updates: dict) -> str | None:
+    """A PATCH of a session (`SessionUpdate`): the program, the start (moving
+    it keeps where it was first planned; null puts it back to "date to be
+    set"), the end or the length, who ran it, the status (cancelling cancels
+    its bookings). Returns the warning worth telling her."""
+    program = await get_program(db, updates.get("program_id") or found.program_id)
+    if "program_id" in updates and updates["program_id"] != found.program_id:
+        if program.archived:
+            raise unprocessable(f"{program.name} is archived")
+        if await db.scalar(
+            select(func.count())
+            .select_from(Booking)
+            .where(Booking.session_id == found.id, Booking.enrollment_id.is_not(None))
+        ):
+            raise unprocessable("Course block classes are booked on it — the program stays")
+
+    team_ids = updates.pop("team_ids", None) if "team_ids" in updates else ...
+    duration = updates.pop("duration_minutes", None)
+    starts_at = from_db(found.starts_at)
+    ends_at = from_db(found.ends_at)
+    new_start = starts_at
+    if "starts_at" in updates:
+        given = updates.pop("starts_at")
+        new_start = None if given is None else from_wire(given)
+        if new_start is None:
+            if starts_at is not None and ends_at is not None and duration is None:
+                # Back to "date to be set": the length is remembered
+                found.duration_minutes = int((ends_at - starts_at).total_seconds() // 60)
+            ends_at = None  # back to "date to be set"
+            updates.pop("ends_at", None)
+        elif "ends_at" not in updates and duration is None:
+            # Moved, not stretched: the end keeps the length; a first date
+            # gets the length planned for it (or the program's)
+            length = (
+                ends_at - starts_at
+                if starts_at is not None and ends_at is not None
+                else dt.timedelta(minutes=found.duration_minutes or program.duration_minutes)
+            )
+            ends_at = new_start + length
+    if "ends_at" in updates:
+        given = updates.pop("ends_at")
+        if new_start is None and given is not None:
+            raise unprocessable("Set the start first — the date is still to be set")
+        ends_at = None if given is None else from_wire(given)
+    elif duration is not None:
+        if new_start is None:
+            found.duration_minutes = duration
+        else:
+            ends_at = new_start + dt.timedelta(minutes=duration)
+    if new_start is not None and ends_at is None:
+        raise unprocessable("A session with a start has an end")
+    check_dated(program, new_start)
+    check_times(new_start, ends_at)
+
+    cancelling = (
+        updates.get("status") == SessionStatus.CANCELLED and found.status != SessionStatus.CANCELLED
+    )
+    await set_start(db, found, new_start)
+    found.ends_at = ends_at
+    if new_start is not None:
+        found.duration_minutes = None  # the end says it now
+    for field, value in updates.items():
+        setattr(found, field, value)
+    if team_ids is not ...:
+        await team_service.set_session_team(db, found.id, team_ids or [])
+    warning = await cancel_session(db, found) if cancelling else None
+    await db.flush()
+    return warning
+
+
+async def mark_attended(db: AsyncSession, found: ClassSession) -> int:
+    """Everyone still `booked` came — named attendees too; the session is
+    then done. No-shows and cancellations stay as they are. Returns how many
+    bookings changed."""
+    if found.status == SessionStatus.CANCELLED:
+        raise unprocessable("This session is cancelled")
+    if found.starts_at is None:
+        raise unprocessable("This session has no date yet — set it first")
+    bookings = list(
+        (
+            await db.execute(
+                select(Booking).where(
+                    Booking.session_id == found.id, Booking.status == BookingStatus.BOOKED
+                )
+            )
+        ).scalars()
+    )
+    for booking in bookings:
+        booking.status = BookingStatus.ATTENDED
+    if bookings:
+        attendees = (
+            await db.execute(
+                select(BookingAttendee).where(
+                    BookingAttendee.booking_id.in_([b.id for b in bookings]),
+                    BookingAttendee.status == BookingStatus.BOOKED,
+                )
+            )
+        ).scalars()
+        for attendee in attendees:
+            attendee.status = BookingStatus.ATTENDED
+    found.status = SessionStatus.DONE
+    await db.flush()
+    return len(bookings)

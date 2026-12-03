@@ -408,6 +408,9 @@ class SessionFields(BaseModel):
     team_ids: list[uuid.UUID] | None = None
     note: str | None = Field(default=None, max_length=4000)
     status: SessionStatus | None = None
+    # A dated session: its end becomes start + this. One whose date is to
+    # be set: the length it will have
+    duration_minutes: int | None = Field(default=None, ge=5, le=24 * 60)
 
     @field_validator("title", "led_by", "note")
     @classmethod
@@ -472,6 +475,9 @@ class SessionRead(BaseModel):
     # Null: the date is to be set ("to schedule")
     starts_at: dt.datetime | None
     ends_at: dt.datetime | None
+    # End − start; while the date is to be set, the length planned (or the
+    # program's)
+    duration_minutes: int | None = None
     # Where it was first planned, when it was moved with people on it
     rescheduled_from: dt.datetime | None
     # As set on the session (null: the program's) and as it applies
@@ -654,6 +660,8 @@ class BookingRead(BaseModel):
     total: float | None
     currency: str
     marked_paid: bool
+    # Its payments need an invoice: as set, or when the payer is a company
+    needs_invoice: bool = False
     payment: PaymentState
     # Settled: by payments and vouchers, by its course block, or marked paid
     paid: bool
@@ -805,30 +813,85 @@ class EnrollmentResult(BaseModel):
 
 
 class EventCreate(ClientRef):
-    """A team building or a birthday party in one request: the session of an
-    event program, the booking of whoever orders it (`client_id`, or a new
+    """A team building or a birthday party in one request: what kind (an
+    event program, or just its `event_type` — the program is found or made),
+    the session, the booking of whoever orders it (`client_id`, or a new
     `name` — `kind: company` for a firm), the number of people, the price
-    (per person, or a `total` for the lump sum), who runs it, and an advance
-    taken now."""
+    (per person, or a `total` for the lump sum), who runs it, the people by
+    name if she has them, and an advance taken now."""
 
-    program_id: uuid.UUID
+    # One or the other; neither is an event of type `other`
+    program_id: uuid.UUID | None = None
+    event_type: EventType | None = None
     # Null: the date is to be set
     starts_at: dt.datetime | None = None
     ends_at: dt.datetime | None = None
     duration_minutes: int | None = Field(default=None, ge=5, le=24 * 60)
     title: str | None = Field(default=None, max_length=160)
     team_ids: list[uuid.UUID] = []
-    # Default: one adult — none when `payer_attends` is false and there are children
+    # Default: one adult — none when the orderer does not take part (a
+    # company never does unless said) and there are children
     adults: int | None = Field(default=None, ge=0, le=500)
     children: int = Field(default=0, ge=0, le=500)
     payer_attends: bool | None = None
     adult_price: Money | None = None
     child_price: Money | None = None
+    currency: Currency | None = None
     discount_amount: Money | None = None
     discount_percent: Decimal | None = Percent()
     total: Money | None = None
+    # The people coming, by name; the seats grow to hold them
+    attendees: list[AttendeeIn] = []
+    # Default: when the orderer is a company
+    needs_invoice: bool | None = None
     note: str | None = Field(default=None, max_length=4000)
     advance: PaymentIn | None = None
+
+
+class EventUpdate(ClientRef):
+    """One edit for the whole event; a PATCH changes only what it names.
+
+    - The session: `title`, `starts_at` (null: back to "date to be set"),
+      `duration_minutes`, `team_ids`, `note`, `status` (`done` marks everyone
+      came — it needs a date; `cancelled` cancels the booking and warns about
+      the money on it; `planned` opens it again), the kind (`event_type` or
+      `program_id`).
+    - The booking: `adults`, `children`, `payer_attends`, the prices
+      (`adult_price` / `child_price`, or `total` alone for one sum — null
+      prices and a null total clear the price), `needs_invoice` (its income
+      lines follow), `settled` (nothing more to pay: the advance was all).
+    - Who orders it: `client_id` or a new `name` — its payment lines follow.
+    """
+
+    title: str | None = Field(default=None, max_length=160)
+    starts_at: dt.datetime | None = None
+    duration_minutes: int | None = Field(default=None, ge=5, le=24 * 60)
+    team_ids: list[uuid.UUID] | None = None
+    note: str | None = Field(default=None, max_length=4000)
+    status: SessionStatus | None = None
+    program_id: uuid.UUID | None = None
+    event_type: EventType | None = None
+    adults: int | None = Field(default=None, ge=0, le=500)
+    children: int | None = Field(default=None, ge=0, le=500)
+    payer_attends: bool | None = None
+    adult_price: Money | None = None
+    child_price: Money | None = None
+    total: Money | None = None
+    needs_invoice: bool | None = None
+    settled: bool | None = None
+
+    @field_validator("title", "note")
+    @classmethod
+    def _blank_text(cls, value: str | None) -> str | None:
+        return _blank_is_none(value)
+
+
+class ParticipantsIn(BaseModel):
+    """People coming to an event, by name or from the book. Each one is a
+    profile (made from the name when new), so they show in People with the
+    event in their history. The seats grow to hold them."""
+
+    participants: list[AttendeeIn] = Field(min_length=1)
 
 
 class EventRead(BaseModel):

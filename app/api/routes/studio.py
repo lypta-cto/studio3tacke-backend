@@ -26,9 +26,6 @@ from app.api.deps import AdminOnly, CurrentUser, MemberOnly, SessionDep, get_cur
 from app.core import clock
 from app.models.sales import Voucher
 from app.models.studio import (
-    Booking,
-    BookingAttendee,
-    BookingStatus,
     ClassSession,
     Client,
     ClientKind,
@@ -67,7 +64,6 @@ from app.schemas.studio import (
 from app.services import clients as client_service
 from app.services import payments
 from app.services import studio as service
-from app.services import team as team_service
 from app.services.money import unprocessable
 
 router = APIRouter(
@@ -366,56 +362,7 @@ async def update_session(
     found = await service.get_session(db, session_id)
     updates = payload.model_dump(exclude_unset=True)
     no_empty(updates, ("program_id", "status"))
-
-    program = await service.get_program(db, updates.get("program_id") or found.program_id)
-    if "program_id" in updates and updates["program_id"] != found.program_id:
-        if program.archived:
-            raise unprocessable(f"{program.name} is archived")
-        if await db.scalar(
-            select(func.count())
-            .select_from(Booking)
-            .where(Booking.session_id == found.id, Booking.enrollment_id.is_not(None))
-        ):
-            raise unprocessable("Course block classes are booked on it — the program stays")
-
-    team_ids = updates.pop("team_ids", None) if "team_ids" in updates else ...
-    starts_at = service.from_db(found.starts_at)
-    ends_at = service.from_db(found.ends_at)
-    new_start = starts_at
-    if "starts_at" in updates:
-        given = updates.pop("starts_at")
-        new_start = None if given is None else service.from_wire(given)
-        if new_start is None:
-            ends_at = None  # back to "date to be set"
-            updates.pop("ends_at", None)
-        elif "ends_at" not in updates:
-            # Moved, not stretched: the end keeps the length; a first date
-            # gets the program's length
-            length = (
-                ends_at - starts_at
-                if starts_at is not None and ends_at is not None
-                else dt.timedelta(minutes=program.duration_minutes)
-            )
-            ends_at = new_start + length
-    if "ends_at" in updates:
-        given = updates.pop("ends_at")
-        if new_start is None and given is not None:
-            raise unprocessable("Set the start first — the date is still to be set")
-        ends_at = None if given is None else service.from_wire(given)
-    if new_start is not None and ends_at is None:
-        raise unprocessable("A session with a start has an end")
-    service.check_dated(program, new_start)
-    service.check_times(new_start, ends_at)
-
-    cancelling = updates.get("status") == Status.CANCELLED and found.status != Status.CANCELLED
-    await service.set_start(db, found, new_start)
-    found.ends_at = ends_at
-    for field, value in updates.items():
-        setattr(found, field, value)
-    if team_ids is not ...:
-        await team_service.set_session_team(db, found.id, team_ids or [])
-    warning = await service.cancel_session(db, found) if cancelling else None
-    await db.flush()
+    warning = await service.update_session(db, found, updates)
     detail = await service.session_detail(db, found)
     detail.warning = warning
     return detail
@@ -443,35 +390,8 @@ async def mark_everyone_attended(session_id: uuid.UUID, db: SessionDep) -> BulkR
     """Everyone still `booked` came — named attendees too; the session is
     then done. No-shows and cancellations stay as they are."""
     found = await service.get_session(db, session_id)
-    if found.status == Status.CANCELLED:
-        raise unprocessable("This session is cancelled")
-    if found.starts_at is None:
-        raise unprocessable("This session has no date yet — set it first")
-    bookings = list(
-        (
-            await db.execute(
-                select(Booking).where(
-                    Booking.session_id == session_id, Booking.status == BookingStatus.BOOKED
-                )
-            )
-        ).scalars()
-    )
-    for booking in bookings:
-        booking.status = BookingStatus.ATTENDED
-    if bookings:
-        attendees = (
-            await db.execute(
-                select(BookingAttendee).where(
-                    BookingAttendee.booking_id.in_([b.id for b in bookings]),
-                    BookingAttendee.status == BookingStatus.BOOKED,
-                )
-            )
-        ).scalars()
-        for attendee in attendees:
-            attendee.status = BookingStatus.ATTENDED
-    found.status = Status.DONE
-    await db.flush()
-    return BulkResult(session=await service.session_detail(db, found), changed=len(bookings))
+    changed = await service.mark_attended(db, found)
+    return BulkResult(session=await service.session_detail(db, found), changed=changed)
 
 
 # --- Bookings -------------------------------------------------------------------

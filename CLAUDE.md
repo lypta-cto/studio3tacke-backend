@@ -100,7 +100,10 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   pointing at the block, so used / left / to schedule are counted from them
   and a cancelled class can be made up (`app/services/enrollments.py`).
 - **events** — team buildings and birthdays (`/studio/events`): a session +
-  the orderer's booking + advances in one request; costs are expenses
+  the orderer's booking + the people (its attendees, each a client profile)
+  + advances in one request, made from the event type alone (the program is
+  found or made); one `PATCH` edits the whole event (day, length, people,
+  price, orderer, team, needs invoice, settled, status); costs are expenses
   pointing at the session; result = paid − costs (`app/services/events.py`).
 - **sales** — vouchers (`/studio/vouchers`: sold = income, redeemed = no new
   money; only a paid one is redeemable; refunded in full = `refunded`;

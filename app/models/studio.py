@@ -153,6 +153,9 @@ class ClassSession(UUIDMixin, TimestampMixin, Base):
     # Where it was first planned, once it was moved with people on it:
     # "moved from 12 Oct to 9 Nov"
     rescheduled_from: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # The planned length while the date is to be set ("three hours, the day
+    # to agree"); a dated session's length is its end − start
+    duration_minutes: Mapped[int | None] = mapped_column(Integer)
 
     # Null: the program's capacity
     capacity: Mapped[int | None] = mapped_column(Integer)
@@ -293,6 +296,9 @@ class Booking(UUIDMixin, TimestampMixin, Base):
     # Settled with no line in the book (paid long ago, a favour). Payments
     # and vouchers settle a booking on their own.
     marked_paid: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Its payments need an invoice (null: when the payer is a company). An
+    # event's orderer decides it once; each payment line carries it
+    needs_invoice: Mapped[bool | None] = mapped_column(Boolean)
 
     # A class of a course block: paid by the block, not here
     enrollment_id: Mapped[uuid.UUID | None] = mapped_column(

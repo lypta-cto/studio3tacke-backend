@@ -218,6 +218,49 @@ file. Everything below it is already updated.
 
 ---
 
+## Events v2 (2026-12-03, migration `b4d8e2a6c1f3`)
+
+Additive; nothing that worked before changes shape.
+
+- **An event from its type**: `POST /studio/events` takes `event_type`
+  (`team_building` / `birthday` / `other`) instead of `program_id`. The
+  first event program of that type is used, and one is made when there is
+  none ("Team building" 3 h, "Birthday party" 2 h, "Event" 2 h) — no program
+  has to be set up before the first team building. `program_id` still works.
+- **The people coming**: `EventCreate.attendees: AttendeeIn[]` and
+  `POST /studio/events/{id}/participants {participants: AttendeeIn[]}`. Each
+  is a client profile (made from the name when new), so they show in People
+  with the event in their history. More names than seats **grows the seats**
+  (a price per person raises the total; a lump sum stays); the result's
+  `warning` says so: *"13 people now (was 12) — the total is 45 500 RSD"*.
+  Take one off with `DELETE /studio/attendees/{id}` (the seat stays).
+- **A company orders for its people**: with a company as the orderer,
+  `payer_attends` defaults to false.
+- **Needs invoice, once**: `EventCreate.needs_invoice` / `EventUpdate.needs_invoice`
+  is stored on the booking (`studio_bookings.needs_invoice`, null: when the
+  payer is a company). Every payment on the booking defaults to it, and
+  changing it updates the booking's income lines. `BookingRead.needs_invoice`
+  is the value that applies.
+- **One edit for the event**: `PATCH /studio/events/{id}` (`EventUpdate`) —
+  the session (`title`, `starts_at` / null, `duration_minutes`, `team_ids`,
+  `note`, `event_type` / `program_id`), the booking (`adults`, `children`,
+  `payer_attends`, `adult_price`, `child_price`, `total`; null prices and a
+  null total clear the price), who orders it (`client_id` or a new `name`;
+  the booking and its payment lines move to them), `needs_invoice`,
+  `settled` (nothing more to pay — "the advance was all": `marked_paid`, no
+  line is touched) and `status`: `done` marks everyone came (422 without a
+  date), `cancelled` cancels the booking and warns about the money on it
+  (an advance kept stays income), `planned` opens it again (the booking back
+  to `booked`). Returns `EventResult {event, warning}`.
+- **Delete an event** made by mistake: `DELETE /studio/events/{id}`, 409
+  once a payment or a cost hangs off it (cancel it instead). Profiles made
+  for it stay.
+- **A length while the date is to be set**: `studio_sessions.duration_minutes`.
+  `SessionRead.duration_minutes` is end − start, or — with no date — the
+  length planned (or the program's). Setting the date uses it;
+  `PATCH {starts_at: null}` remembers the length; `PATCH {duration_minutes}`
+  on a dated session moves its end (sessions too, not only events).
+
 ## Payment state (worked out, never stored)
 
 Every booking, course block, voucher and sale has a `payment`:
@@ -283,7 +326,7 @@ the truth.
 
 ```
 {id, program_id, program: {id, name, kind, event_type, color, price, child_price, currency},
- title, starts_at (null: date to be set), ends_at, rescheduled_from, capacity, effective_capacity,
+ title, starts_at (null: date to be set), ends_at, duration_minutes, rescheduled_from, capacity, effective_capacity,
  led_by, team: [{id, name, color}], note, status: planned|done|cancelled,
  taken, attended, no_show, booking_count, paid, unpaid}
 ```
@@ -309,7 +352,7 @@ the truth.
 | `POST /studio/sessions` | `{program_id, starts_at?, ends_at? \| duration_minutes?, capacity?, team_ids?, led_by?, title?, note?, status?}`. No `starts_at`: date to be set (not a course). |
 | `POST /studio/sessions/series` | A course's weeks: `{program_id, starts_at, count, weekdays?, every_weeks?, team_ids?, …}` |
 | `GET /studio/sessions/{id}` | `SessionDetail` |
-| `PATCH /studio/sessions/{id}` | `team_ids` replaces the team. Moving `starts_at` without `ends_at` keeps the length. Moving a session that has bookings sets `rescheduled_from` (the first planned start); moving it back there clears it. Setting the date of one to schedule is the same edit; `starts_at: null` unsets it. `status: cancelled` cancels its booked bookings (see Changes). |
+| `PATCH /studio/sessions/{id}` | `team_ids` replaces the team. Moving `starts_at` without `ends_at` keeps the length; `duration_minutes` sets it (the end moves, or — with no date — it is kept for when the date is set). Moving a session that has bookings sets `rescheduled_from` (the first planned start); moving it back there clears it. Setting the date of one to schedule is the same edit; `starts_at: null` unsets it. `status: cancelled` cancels its booked bookings (see Changes). |
 | `DELETE /studio/sessions/{id}` | 409 while anyone is booked on it. Cancel it instead (`status: cancelled`). |
 | `POST /studio/sessions/{id}/attended` | Everyone still `booked` came, named attendees included, and the session is `done`. Returns `{session, changed}`. |
 
@@ -322,7 +365,7 @@ the truth.
  payer_attends, status: booked|attended|no_show|cancelled,
  adults, children, seats, cancelled_adults, cancelled_children,
  adult_price, child_price, discount_amount, discount_percent, subtotal, total, currency,
- marked_paid, payment, paid, money_entry_id,
+ marked_paid, needs_invoice, payment, paid, money_entry_id,
  payments: EntryBrief[], vouchers: [{id, code, value, currency}],
  attendees: [{id, client_id, name, child, status, effective_status}],
  moves: [{id, from_session_id, to_session_id, from_starts_at, to_starts_at, moved_at, note}],
@@ -457,23 +500,37 @@ use `POST /studio/payments` with `enrollment_id`.
 
 ## Events — `/studio/events`
 
+An event is a session of an event program + the booking of whoever orders
+it (a company or a person) + Money lines: its payments (advances, the rest)
+and its costs (expenses with `session_id`). The people coming are the
+booking's attendees. No table of its own, so the agenda, People and Money
+read it like any other session.
+
 `EventRead`:
 
 ```
-{session: SessionRead, booking: BookingRead, event_type, agreed, payment,
+{session: SessionRead, booking: BookingRead | null, event_type, agreed, payment,
  advances: EntryBrief[], costs: EntryBrief[], money: [{currency, income, costs, result}]}
 ```
 
+The people are `booking.attendees`; the count is `booking.seats`; who runs
+it is `session.team`; the status is `session.status`; "needs invoice" is
+`booking.needs_invoice`; "the advance was all" is `booking.marked_paid`.
+
 | | |
 |---|---|
-| `GET /studio/events?from=&to=` | The sessions of event programs. |
-| `POST /studio/events` | **Record an event with its advance** in one request: `{program_id, starts_at? (none: date to be set), ends_at?, title?, team_ids?, client_id \| name, kind?: company, adults?, children?, payer_attends?, adult_price? \| total?, advance?: PaymentIn}`. Returns `EventResult {event, warning?, entry?}`. |
-| `GET /studio/events/{session_id}` | `EventRead` |
+| `GET /studio/events?from=&to=` | The sessions of event programs, oldest first, those to schedule last. |
+| `POST /studio/events` | **Record an event** in one request (`EventCreate`): `{event_type \| program_id, starts_at? (none: date to be set), ends_at? \| duration_minutes?, title?, team_ids?, client_id \| name, kind?: company, phone?, email?, adults?, children?, payer_attends?, adult_price?, child_price? \| total?, currency?, attendees?: AttendeeIn[], needs_invoice?, note?, advance?: PaymentIn}`. Returns `EventResult {event, warning?, entry?}`. |
+| `GET /studio/events/{session_id}` | `EventRead` (422 for a session that is not an event). |
+| `PATCH /studio/events/{session_id}` | One edit for the whole event (`EventUpdate`, see Events v2). Returns `EventResult {event, warning?}`. |
+| `POST /studio/events/{session_id}/participants` | `{participants: AttendeeIn[]}` — the seats grow to hold them. Returns `EventResult`. |
+| `DELETE /studio/events/{session_id}` | 409 once money hangs off it. |
 
 - **Costs** are expenses in Money with `session_id` set to the event's
-  session, for example clay bought from the advance.
+  session, for example clay bought from the advance, lunch for the team.
 - **Result** = income (net of refunds) − costs.
-- **The rest** is paid later with `POST /studio/payments {booking_id}`.
+- **The rest** is paid later with `POST /studio/payments {booking_id}`;
+  "nothing more to pay" is `PATCH {settled: true}`.
 
 ## Vouchers — `/studio/vouchers`
 
@@ -613,7 +670,7 @@ or `EnrollmentCreate`. The rules:
    `voucher_ids` on Ana's booking covers it with no new income.
 3. **Record an event advance**:
    `POST /studio/events`
-   `{"program_id": "…", "starts_at": "…", "name": "Firma d.o.o.", "kind": "company", "adults": 15, "total": 60000, "advance": {"amount": 20000}}`.
+   `{"event_type": "team_building", "starts_at": "…", "name": "Firma d.o.o.", "kind": "company", "adults": 15, "total": 60000, "attendees": [{"name": "Ana"}], "advance": {"amount": 20000}}`.
    Returns the event (agreed 60 000, partly paid, 40 000 due) and an income
    line in Team building marked needs-invoice. Costs are expenses with
    `session_id`. The rest goes through `POST /studio/payments {booking_id}`.

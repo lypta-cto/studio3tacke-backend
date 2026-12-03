@@ -394,6 +394,8 @@ async def record_payment(
 
     client = found.client
     needs_invoice = payload.needs_invoice
+    if needs_invoice is None and isinstance(found.obj, Booking):
+        needs_invoice = found.obj.needs_invoice  # an event's orderer said it once
     if needs_invoice is None:
         needs_invoice = client is not None and client.kind == ClientKind.COMPANY
 

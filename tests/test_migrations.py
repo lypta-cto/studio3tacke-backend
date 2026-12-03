@@ -249,6 +249,19 @@ async def check_v1(conn) -> None:
     )
     assert course == 4
 
+    # Events v2: rows already there read as before (no length kept apart,
+    # needs invoice by the payer's kind)
+    assert (
+        await conn.fetchval(
+            "SELECT count(*) FROM studio_sessions WHERE duration_minutes IS NOT NULL"
+        )
+        == 0
+    )
+    assert (
+        await conn.fetchval("SELECT count(*) FROM studio_bookings WHERE needs_invoice IS NOT NULL")
+        == 0
+    )
+
 
 async def check_first_version(conn) -> None:
     i = IDS
