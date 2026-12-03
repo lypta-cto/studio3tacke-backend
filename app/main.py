@@ -10,7 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from starlette.middleware.sessions import SessionMiddleware
 
-from app.api.routes import auth, money, oauth, studio, users, workspace
+from app.api.routes import auth, invoices, money, oauth, studio, users, workspace
 from app.core.config import settings
 from app.core.database import engine
 
@@ -58,6 +58,8 @@ def create_app() -> FastAPI:
     app.include_router(workspace.router, prefix=settings.API_V1_PREFIX)
     app.include_router(money.router, prefix=settings.API_V1_PREFIX)
     app.include_router(studio.router, prefix=settings.API_V1_PREFIX)
+    app.include_router(invoices.router, prefix=settings.API_V1_PREFIX)
+    app.include_router(invoices.integration_router, prefix=settings.API_V1_PREFIX)
 
     # Uploaded avatars. Behind a CDN or object store in production — see
     # app/services/media.py.

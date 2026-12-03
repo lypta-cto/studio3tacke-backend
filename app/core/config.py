@@ -144,6 +144,39 @@ class Settings(BaseSettings):
     # row owns it and Settings → Workspace is where it changes.
     WORKSPACE_NAME: str = "Studio 3 tačke"
 
+    # --- Fakturify (her invoices) ---------------------------------------------
+    # Milica issues invoices in Fakturify; the app mirrors them read-only
+    # (app/services/fakturify.py). All optional: with no key the Invoices
+    # page says "not connected" and the endpoints answer 501.
+    FAKTURIFY_API_BASE: str = "https://fakturio-api.onrender.com/api/v1/metrics"
+    # Fakturify's metrics API has two keys; the weaker "read" key is refused
+    # on the per-account routes, so the admin key is the weakest that can
+    # read her invoices. It can do far more than that on Fakturify's side —
+    # the client here only ever sends GETs to her one account's invoices.
+    # Secret: never in the browser, never in git.
+    FAKTURIFY_ADMIN_KEY: str | None = None
+    # Which Fakturify account is hers: by the PIB on its company profile, or
+    # straight by id. The id is better — it skips the discovery call, which
+    # lists every Fakturify account.
+    FAKTURIFY_ACCOUNT_PIB: str | None = None
+    FAKTURIFY_ACCOUNT_ID: str | None = None
+
+    @field_validator(
+        "FAKTURIFY_ADMIN_KEY", "FAKTURIFY_ACCOUNT_PIB", "FAKTURIFY_ACCOUNT_ID", mode="before"
+    )
+    @classmethod
+    def _blank_is_unset(cls, value: str | None) -> str | None:
+        """`FAKTURIFY_ACCOUNT_ID=` in a .env means not set, not the empty id."""
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @property
+    def fakturify_configured(self) -> bool:
+        return bool(
+            self.FAKTURIFY_ADMIN_KEY and (self.FAKTURIFY_ACCOUNT_ID or self.FAKTURIFY_ACCOUNT_PIB)
+        )
+
     # --- Who may join ---------------------------------------------------------
     # This is a private workspace: POST /auth/register is closed, so nobody can
     # sign themselves up. Accounts are made by an admin (POST /users) and
