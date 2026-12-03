@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     BACKEND_URL: str = "http://localhost:8006"
 
     # Who may get an account CREATED through Google sign-in. Comma-separated
-    # emails or whole domains ("ana@gmail.com, @studio3tacke.rs"). Accounts
+    # emails or whole domains ("ana@gmail.com, @tritacke.com"). Accounts
     # that already exist can always sign in with Google; with this EMPTY,
     # Google never creates a new one — the public door stays shut.
     GOOGLE_ALLOWED_EMAILS: Annotated[list[str], NoDecode] = []

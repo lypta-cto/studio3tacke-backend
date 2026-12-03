@@ -63,13 +63,13 @@ services:
         sync: false
 
       # The Vercel site's URL. Needed for CORS and the OAuth redirect back.
-      # https://app.studio3tacke.rs
+      # https://app.tritacke.com
       - key: FRONTEND_URL
         sync: false
       - key: CORS_ORIGINS
         sync: false
 
-      # Also https://app.studio3tacke.rs — NOT this service's onrender.com
+      # Also https://app.tritacke.com — NOT this service's onrender.com
       # host. BACKEND_URL is what the Google callback URL is built from, and
       # the callback is what sets the refresh cookie. Sent to onrender.com,
       # that cookie lands on a domain the frontend never reads: sign-in then

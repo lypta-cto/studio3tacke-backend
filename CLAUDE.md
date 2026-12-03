@@ -73,7 +73,7 @@ container boot via `entrypoint.sh`) + **Azure** Postgres (Flexible Server).
 `/health` reports the database and the live commit hash.
 
 `BACKEND_URL` in production is the **frontend's** domain
-(`https://app.studio3tacke.rs`), not the `onrender.com` host: Vercel rewrites
+(`https://app.tritacke.com`), not the `onrender.com` host: Vercel rewrites
 `/api/*` here, and `BACKEND_URL` is what the Google callback URL is built
 from — point it at Render and the refresh cookie lands on a domain the app
 never reads, so sign-in fails with no error anywhere.
