@@ -105,9 +105,12 @@ def create_app() -> FastAPI:
                 "status": "ok" if database == "ok" else "degraded",
                 "database": database,
                 "environment": settings.ENVIRONMENT,
-                # Render injects RENDER_GIT_COMMIT — makes "which version is
-                # actually live?" a one-curl question
-                "commit": os.environ.get("RENDER_GIT_COMMIT", "dev")[:7],
+                # Vercel injects VERCEL_GIT_COMMIT_SHA (Render: RENDER_GIT_COMMIT) —
+                # makes "which version is actually live?" a one-curl question
+                "commit": (
+                    os.environ.get("VERCEL_GIT_COMMIT_SHA")
+                    or os.environ.get("RENDER_GIT_COMMIT", "dev")
+                )[:7],
             },
         )
 

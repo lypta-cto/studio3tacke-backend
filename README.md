@@ -57,6 +57,7 @@ disables Google sign-in (those endpoints then answer 501).
 
 ## Deploy
 
-`render.yaml` is the whole recipe for the Render docker service; migrations run
-on container boot through `entrypoint.sh`. `/health` reports the database state
+A **Vercel** Python function (`vercel.json`: region fra1) on **Azure** Postgres.
+Migrations do **not** run on deploy — run `alembic upgrade head` against Azure
+from a laptop. The Dockerfile / `entrypoint.sh` are for local docker only. `/health` reports the database state
 and the deployed commit. Full runbook: `../studio3tacke/docs/deploy.md`.

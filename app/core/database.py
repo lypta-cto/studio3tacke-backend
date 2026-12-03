@@ -1,14 +1,17 @@
 from collections.abc import AsyncGenerator
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.core.config import settings
 
-engine = create_async_engine(
-    str(settings.DATABASE_URL),
-    echo=settings.DEBUG,
-    pool_pre_ping=True,  # Neon suspends idle compute; this reopens dead connections
-)
+# On Vercel every warm function instance would keep its own pool of five, and
+# instances come and go on their own — on a B1ms server shared with Positive
+# Vibes (~35 usable connections) that adds up fast. Without a pool, a request
+# opens one connection and closes it when it is done.
+_pool = {"poolclass": NullPool} if settings.ON_VERCEL else {"pool_pre_ping": True}
+
+engine = create_async_engine(str(settings.DATABASE_URL), echo=settings.DEBUG, **_pool)
 
 SessionLocal = async_sessionmaker(
     engine,

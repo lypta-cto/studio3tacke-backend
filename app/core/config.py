@@ -1,3 +1,4 @@
+import os
 import re
 from functools import lru_cache
 from typing import Annotated, Literal
@@ -121,10 +122,20 @@ class Settings(BaseSettings):
     def google_redirect_uri(self) -> str:
         return f"{self.BACKEND_URL}{self.API_V1_PREFIX}/auth/google/callback"
 
+    # --- Hosting ------------------------------------------------------------
+    # Vercel sets VERCEL=1 in every function. It decides the connection pool
+    # (app/core/database.py) and where uploads may be written.
+    ON_VERCEL: bool = Field(default_factory=lambda: bool(os.environ.get("VERCEL")))
+
     # --- Uploads -------------------------------------------------------------
-    # Local disk. Swap app/services/media.py for S3/R2 when you scale past one
-    # machine — the rest of the app only ever sees the returned URL.
-    UPLOAD_DIR: str = "uploads"
+    # Local disk. On Vercel the code directory is read-only and only /tmp is
+    # writable — and /tmp is gone with the instance, so an uploaded avatar there
+    # does not last. Durable files (avatars now, her documents later) belong in
+    # Azure Blob Storage: swap app/services/media.py, the rest of the app only
+    # ever sees the returned URL.
+    UPLOAD_DIR: str = Field(
+        default_factory=lambda: "/tmp/uploads" if os.environ.get("VERCEL") else "uploads"
+    )
     UPLOAD_URL_PREFIX: str = "/uploads"
     MAX_AVATAR_BYTES: int = 5 * 1024 * 1024
 

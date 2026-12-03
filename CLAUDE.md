@@ -68,14 +68,17 @@ This is a private workspace, and two doors are deliberately shut:
 
 ## Deploy
 
-Render docker service (`render.yaml` is the whole recipe; migrations run on
-container boot via `entrypoint.sh`) + **Azure** Postgres (Flexible Server).
+**Vercel** Python function (`vercel.json`: region fra1, next to the database)
++ **Azure** Postgres — database `studio3tacke` on Positive Vibes' Flexible
+Server. On Vercel (`settings.ON_VERCEL`) there is no connection pool and
+uploads go to `/tmp` (not durable — her files will need Azure Blob Storage).
+Migrations do **not** run on deploy: `alembic upgrade head` from a laptop.
 `/health` reports the database and the live commit hash.
 
 `BACKEND_URL` in production is the **frontend's** domain
-(`https://app.tritacke.com`), not the `onrender.com` host: Vercel rewrites
+(`https://app.tritacke.com`), not `studio3tacke-backend.vercel.app`: the front rewrites
 `/api/*` here, and `BACKEND_URL` is what the Google callback URL is built
-from — point it at Render and the refresh cookie lands on a domain the app
+from — point it at the API's own host and the refresh cookie lands on a domain the app
 never reads, so sign-in fails with no error anywhere.
 
 `DATABASE_URL` takes a provider's connection string verbatim; `Settings`
