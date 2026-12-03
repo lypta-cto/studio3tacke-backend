@@ -1,0 +1,90 @@
+# Render blueprint for the Studio 3 tačke API.
+#
+# Point Render at this file (New → Blueprint) or copy the values into the
+# manual form — same settings either way. Secrets are `sync: false` on
+# purpose: Render prompts for them once and stores them itself, so nothing
+# sensitive is ever committed here.
+#
+# The database is not created here — attach whatever Postgres the app ends up
+# using (Render Postgres, Neon, Azure Flexible Server) and paste its
+# connection string into DATABASE_URL below.
+#
+# The service name has to match the host `vercel.json` rewrites to in the
+# frontend repo. Change one, change the other.
+
+services:
+  - type: web
+    name: studio3tacke-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # Same region as the people using it — every request pays the round trip.
+    # A service's region cannot be changed after it is created.
+    region: frankfurt
+    plan: starter
+    branch: main
+
+    # Reports the database too, so a red deploy says which half is broken
+    healthCheckPath: /health
+
+    # Uploaded avatars. Without a disk they live on the container filesystem
+    # and every deploy silently deletes them.
+    disk:
+      name: uploads
+      mountPath: /var/data
+      sizeGB: 1
+
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DEBUG
+        value: false
+
+      # Absolute, because the disk is mounted outside the working directory
+      - key: UPLOAD_DIR
+        value: /var/data/uploads
+
+      # The refresh cookie is first-party: Vercel rewrites /api/* to this
+      # service, so the browser only ever sees one origin. Lax is therefore
+      # enough — and Lax is what Safari doesn't quietly discard.
+      - key: COOKIE_SECURE
+        value: true
+      - key: COOKIE_SAMESITE
+        value: lax
+
+      # Azure Flexible Server. Paste the portal's string exactly as printed,
+      # sslmode=require and all: the app rewrites postgresql:// →
+      # postgresql+asyncpg:// and sslmode= → ssl= itself. This service's
+      # outbound IPs (Connect → Outbound) must be firewall rules on the Azure
+      # server, or connecting hangs rather than fails.
+      - key: DATABASE_URL
+        sync: false
+      # python -m app.cli secret
+      - key: SECRET_KEY
+        sync: false
+
+      # The Vercel site's URL. Needed for CORS and the OAuth redirect back.
+      # https://app.studio3tacke.rs
+      - key: FRONTEND_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+
+      # Also https://app.studio3tacke.rs — NOT this service's onrender.com
+      # host. BACKEND_URL is what the Google callback URL is built from, and
+      # the callback is what sets the refresh cookie. Sent to onrender.com,
+      # that cookie lands on a domain the frontend never reads: sign-in then
+      # fails silently, with no error anywhere. Vercel rewrites /api/* here,
+      # so the app domain reaches this service and the cookie stays
+      # first-party. See ../studio3tacke/docs/deploy.md.
+      - key: BACKEND_URL
+        sync: false
+
+      # Google sign-in
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      # Comma-separated emails/domains allowed to have an account created by
+      # Google. Empty means Google can only sign in accounts that already exist.
+      - key: GOOGLE_ALLOWED_EMAILS
+        sync: false

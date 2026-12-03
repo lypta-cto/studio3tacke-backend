@@ -1,0 +1,84 @@
+# CLAUDE.md — studio3tacke-backend
+
+FastAPI backend for the Studio 3 tačke app (frontend: sibling repo
+`../studio3tacke`). Created on 2026-12-03 from Positive Vibes' API
+(`lypta-cto/positivevibes-backend` @ `c32851a`, before any theatre domain).
+
+Runs on **port 8006** with Postgres in docker on **5438** (db name
+`studio3tacke`) — offset from the other local stacks so they can all run at
+once.
+
+## Stack
+
+Python 3.12 · FastAPI · SQLAlchemy 2 (async) + asyncpg · Alembic · Pydantic v2 ·
+PyJWT · Authlib (Google OAuth) · Argon2 via pwdlib · pytest · ruff.
+
+## Commands
+
+```bash
+docker compose up -d db            # Postgres on :5438
+python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/alembic upgrade head
+.venv/bin/python -m app.cli seed   # first owner (local default: admin@example.com / changeme123)
+.venv/bin/python -m app.cli invite EMAIL owner   # passwordless account, claimed with Google
+.venv/bin/python -m app.cli dev    # http://localhost:8006 — API docs at /docs
+.venv/bin/python -m app.cli secret # generate SECRET_KEY for .env
+.venv/bin/python -m pytest         # runs on aiosqlite, Postgres not required
+.venv/bin/python -m ruff check . && .venv/bin/python -m ruff format .
+```
+
+Migrations: `alembic revision --autogenerate -m "..."` → review → `alembic upgrade head`.
+
+## Layout
+
+Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
+
+- **auth / oauth** — JWT access token (15 min, response body → frontend memory)
+  + rotating refresh token (30 days, httpOnly cookie scoped to `/api/v1/auth`,
+  only a SHA-256 hash stored). Sessions are rows in `refresh_tokens`, which is
+  what makes logout and the Settings session list real.
+- **users** — the reference CRUD pattern for new routers. Ranked roles
+  `viewer < member < admin < owner` (`Role.can`); the frontend `can(role)`
+  helper mirrors it — keep the two in step.
+- **workspace** — workspace branding/rename served to the frontend shell.
+
+Nothing else exists yet: the domain is defined with the owner first
+(`../studio3tacke/docs/vision.md`).
+
+## Who may get in
+
+This is a private workspace, and two doors are deliberately shut:
+
+- `POST /auth/register` returns 403 unless `SIGNUP_OPEN=true`. Accounts are
+  created by an admin (`POST /users`, no password) and claimed on the person's
+  first Google sign-in.
+- Google sign-in only *creates* an account when the address matches
+  `GOOGLE_ALLOWED_EMAILS` (comma-separated addresses, or whole domains written
+  as `@domain`). Empty means Google can only sign in people who already have an
+  account. Accounts that exist may always link Google.
+
+## Conventions
+
+- Every user-visible string in English.
+- Never `git push` unless explicitly asked; run `pytest` and `ruff check` first.
+- New routers follow the users router pattern; new user-owned tables use
+  `ondelete="CASCADE"` on `user_id`.
+- Product docs (vision, architecture, style, deploy runbook, changelog) live in
+  the frontend repo's `docs/` — update the changelog there when work lands.
+
+## Deploy
+
+Render docker service (`render.yaml` is the whole recipe; migrations run on
+container boot via `entrypoint.sh`) + **Azure** Postgres (Flexible Server).
+`/health` reports the database and the live commit hash.
+
+`BACKEND_URL` in production is the **frontend's** domain
+(`https://app.studio3tacke.rs`), not the `onrender.com` host: Vercel rewrites
+`/api/*` here, and `BACKEND_URL` is what the Google callback URL is built
+from — point it at Render and the refresh cookie lands on a domain the app
+never reads, so sign-in fails with no error anywhere.
+
+`DATABASE_URL` takes a provider's connection string verbatim; `Settings`
+rewrites the driver and `sslmode=` itself.
+
+Full runbook: `../studio3tacke/docs/deploy.md`.
