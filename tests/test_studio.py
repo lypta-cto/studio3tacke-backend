@@ -1,5 +1,5 @@
 """
-Studio — programs, sessions, participants and bookings the way the studio
+Studio — programs, sessions, clients and bookings the way the studio
 runs: a one-off workshop at ~4000 RSD with eight places, a course that meets
 every Tuesday at 18:00, people who come once and regulars who come back, and
 a payment that becomes a line in Money's cash jar.
@@ -245,19 +245,20 @@ async def test_booking_someone_new_makes_their_profile_and_once_is_enough(client
 
     result = await book(client, headers, body["id"], name="  Lara Kovač ", phone="064 123")
     booking = result["booking"]
-    assert booking["participant_name"] == "Lara Kovač"
+    assert booking["client_name"] == "Lara Kovač"
     assert booking["status"] == "booked"
-    assert booking["price"] == 4000  # the program's
+    assert booking["adult_price"] == 4000  # the program's
+    assert booking["total"] == 4000
     assert booking["paid"] is False
     assert result["warning"] is None
 
-    lara = booking["participant_id"]
-    profile = (await client.get(f"{STUDIO}/participants/{lara}", headers=headers)).json()
+    lara = booking["client_id"]
+    profile = (await client.get(f"{STUDIO}/clients/{lara}", headers=headers)).json()
     assert profile["phone"] == "064 123"
 
     # The same person twice on one session is refused
     response = await client.post(
-        f"{STUDIO}/sessions/{body['id']}/bookings", json={"participant_id": lara}, headers=headers
+        f"{STUDIO}/sessions/{body['id']}/bookings", json={"client_id": lara}, headers=headers
     )
     assert response.status_code == 409
     assert "Lara Kovač" in response.json()["detail"]
@@ -277,7 +278,7 @@ async def test_over_capacity_is_a_warning_not_a_wall(client, headers):
 
     detail = (await client.get(f"{STUDIO}/sessions/{body['id']}", headers=headers)).json()
     assert detail["taken"] == 3
-    assert [b["participant_name"] for b in detail["bookings"]] == ["Ana", "Jelena", "Maja"]
+    assert [b["client_name"] for b in detail["bookings"]] == ["Ana", "Jelena", "Maja"]
 
     # A cancellation frees the place
     await set_status(client, headers, third["booking"]["id"], "cancelled")
@@ -299,7 +300,7 @@ async def test_everyone_still_booked_is_marked_attended_at_once(client, headers)
     for name in ("Ana", "Maja", "Jelena"):
         await book(client, headers, body["id"], name=name)
     detail = (await client.get(f"{STUDIO}/sessions/{body['id']}", headers=headers)).json()
-    maja = next(b for b in detail["bookings"] if b["participant_name"] == "Maja")
+    maja = next(b for b in detail["bookings"] if b["client_name"] == "Maja")
     await set_status(client, headers, maja["id"], "no_show")
 
     response = await client.post(f"{STUDIO}/sessions/{body['id']}/attended", headers=headers)
@@ -388,11 +389,14 @@ async def test_unmarking_paid_deletes_the_line_it_wrote(client, headers):
     ).json()["booking"]
     entry_id = paid["money_entry_id"]
 
-    # While the line exists, the price is fixed and the booking stays on the roster
+    # While the line exists the booking stays on the roster; a new price
+    # leaves it overpaid, not unpaid
     response = await client.patch(
-        f"{STUDIO}/bookings/{lara['id']}", json={"price": 3000}, headers=headers
+        f"{STUDIO}/bookings/{lara['id']}", json={"adult_price": 3000}, headers=headers
     )
-    assert response.status_code == 422
+    assert response.status_code == 200
+    assert response.json()["booking"]["payment"]["due"] == -1000
+    assert response.json()["booking"]["paid"] is True
     response = await client.delete(f"{STUDIO}/bookings/{lara['id']}", headers=headers)
     assert response.status_code == 409
 
@@ -404,7 +408,8 @@ async def test_unmarking_paid_deletes_the_line_it_wrote(client, headers):
     assert (await client.get(f"{MONEY}/entries/{entry_id}", headers=headers)).status_code == 404
 
 
-async def test_a_line_deleted_in_money_leaves_the_booking_paid(client, headers):
+async def test_a_line_deleted_in_money_makes_the_booking_unpaid_again(client, headers):
+    """Paid is worked out from the lines: the book is the truth."""
     wheel = await program(client, headers)
     body = await new_session(client, headers, wheel["id"], "2026-11-20T18:00:00")
     lara = (await book(client, headers, body["id"], name="Lara"))["booking"]
@@ -414,7 +419,8 @@ async def test_a_line_deleted_in_money_leaves_the_booking_paid(client, headers):
 
     await client.delete(f"{MONEY}/entries/{paid['money_entry_id']}", headers=headers)
     detail = (await client.get(f"{STUDIO}/sessions/{body['id']}", headers=headers)).json()
-    assert detail["bookings"][0]["paid"] is True
+    assert detail["bookings"][0]["paid"] is False
+    assert detail["bookings"][0]["payment"]["status"] == "unpaid"
     assert detail["bookings"][0]["money_entry_id"] is None
 
 
@@ -422,7 +428,8 @@ async def test_paid_without_a_price_or_without_a_line(client, headers):
     free = await program(client, headers, name="Open studio", price=None)
     body = await new_session(client, headers, free["id"], "2026-11-20T18:00:00")
     ana = (await book(client, headers, body["id"], name="Ana"))["booking"]
-    assert ana["price"] is None
+    assert ana["adult_price"] is None
+    assert ana["total"] is None
 
     response = await client.post(f"{STUDIO}/bookings/{ana['id']}/pay", json={}, headers=headers)
     assert response.status_code == 422
@@ -440,7 +447,7 @@ async def test_paid_without_a_price_or_without_a_line(client, headers):
     assert response.status_code == 200
 
 
-# --- Participants and their stats -----------------------------------------------------
+# --- Clients and their stats -----------------------------------------------------
 
 
 async def test_visits_last_visit_and_regulars_come_from_the_bookings(client, headers):
@@ -452,24 +459,24 @@ async def test_visits_last_visit_and_regulars_come_from_the_bookings(client, hea
     ahead = await new_session(client, headers, wheel["id"], "2030-01-10T18:00:00")
 
     lara = (await book(client, headers, sessions[0]["id"], name="Lara"))["booking"]
-    lara_id = lara["participant_id"]
+    lara_id = lara["client_id"]
     await set_status(client, headers, lara["id"], "attended")
-    second = (await book(client, headers, sessions[1]["id"], participant_id=lara_id))["booking"]
+    second = (await book(client, headers, sessions[1]["id"], client_id=lara_id))["booking"]
     await set_status(client, headers, second["id"], "attended")
     await client.post(f"{STUDIO}/bookings/{second['id']}/pay", json={}, headers=headers)
-    third = (await book(client, headers, lesson["id"], participant_id=lara_id))["booking"]
+    third = (await book(client, headers, lesson["id"], client_id=lara_id))["booking"]
     await set_status(client, headers, third["id"], "attended")
-    await book(client, headers, ahead["id"], participant_id=lara_id)
+    await book(client, headers, ahead["id"], client_id=lara_id)
 
     maja = (await book(client, headers, sessions[2]["id"], name="Maja"))["booking"]
     await set_status(client, headers, maja["id"], "no_show")
     await client.post(
-        f"{STUDIO}/participants",
+        f"{STUDIO}/clients",
         json={"name": "Zoran", "tags": ["Kids", " kids", ""]},
         headers=headers,
     )
 
-    profile = (await client.get(f"{STUDIO}/participants/{lara_id}", headers=headers)).json()
+    profile = (await client.get(f"{STUDIO}/clients/{lara_id}", headers=headers)).json()
     stats = profile["stats"]
     assert stats["visits"] == 3
     assert stats["regular"] is True
@@ -488,7 +495,7 @@ async def test_visits_last_visit_and_regulars_come_from_the_bookings(client, hea
         "2026-09-10",
     ]
 
-    listed = (await client.get(f"{STUDIO}/participants", headers=headers)).json()
+    listed = (await client.get(f"{STUDIO}/clients", headers=headers)).json()
     assert [p["name"] for p in listed] == ["Lara", "Maja", "Zoran"]  # by last visit
     maja_row = next(p for p in listed if p["name"] == "Maja")
     assert maja_row["stats"]["visits"] == 0
@@ -496,39 +503,39 @@ async def test_visits_last_visit_and_regulars_come_from_the_bookings(client, hea
     assert maja_row["stats"]["regular"] is False
     assert next(p for p in listed if p["name"] == "Zoran")["tags"] == ["kids"]
 
-    by_name = await client.get(f"{STUDIO}/participants", params={"sort": "name"}, headers=headers)
+    by_name = await client.get(f"{STUDIO}/clients", params={"sort": "name"}, headers=headers)
     assert [p["name"] for p in by_name.json()] == ["Lara", "Maja", "Zoran"]
-    found = await client.get(f"{STUDIO}/participants", params={"q": "kid"}, headers=headers)
+    found = await client.get(f"{STUDIO}/clients", params={"q": "kid"}, headers=headers)
     assert [p["name"] for p in found.json()] == ["Zoran"]
     assert (await client.get(f"{STUDIO}/tags", headers=headers)).json() == ["kids"]
 
     # The roster shows who is a regular
     roster = (await client.get(f"{STUDIO}/sessions/{ahead['id']}", headers=headers)).json()
-    assert roster["bookings"][0]["participant_regular"] is True
-    assert roster["bookings"][0]["participant_visits"] == 3
+    assert roster["bookings"][0]["client_regular"] is True
+    assert roster["bookings"][0]["client_visits"] == 3
 
 
 async def test_someone_with_visits_is_archived_not_deleted(client, session, headers):
     admin = await signed_in(client, session, Role.ADMIN, email="luka@example.com")
     wheel = await program(client, headers)
     body = await new_session(client, headers, wheel["id"], "2026-11-20T18:00:00")
-    lara = (await book(client, headers, body["id"], name="Lara"))["booking"]["participant_id"]
+    lara = (await book(client, headers, body["id"], name="Lara"))["booking"]["client_id"]
 
-    response = await client.delete(f"{STUDIO}/participants/{lara}", headers=headers)
+    response = await client.delete(f"{STUDIO}/clients/{lara}", headers=headers)
     assert response.status_code == 403
-    response = await client.delete(f"{STUDIO}/participants/{lara}", headers=admin)
+    response = await client.delete(f"{STUDIO}/clients/{lara}", headers=admin)
     assert response.status_code == 409
 
     response = await client.patch(
-        f"{STUDIO}/participants/{lara}",
+        f"{STUDIO}/clients/{lara}",
         json={"archived": True, "instagram": "https://instagram.com/lara.k/"},
         headers=headers,
     )
     assert response.json()["instagram"] == "lara.k"
-    listed = (await client.get(f"{STUDIO}/participants", headers=headers)).json()
+    listed = (await client.get(f"{STUDIO}/clients", headers=headers)).json()
     assert listed == []
     listed = await client.get(
-        f"{STUDIO}/participants", params={"include_archived": True}, headers=headers
+        f"{STUDIO}/clients", params={"include_archived": True}, headers=headers
     )
     assert len(listed.json()) == 1
 
@@ -570,7 +577,7 @@ async def test_the_overview_adds_up_the_week(client, headers):
 
 
 async def test_reading_needs_a_session(client):
-    for path in ("/programs", "/sessions", "/overview", "/participants", "/leaders", "/tags"):
+    for path in ("/programs", "/sessions", "/overview", "/clients", "/leaders", "/tags"):
         response = await client.get(f"{STUDIO}{path}")
         assert response.status_code == 401, path
 
@@ -584,5 +591,5 @@ async def test_a_viewer_reads_but_does_not_write(client, session, headers):
     assert (await client.get(f"{STUDIO}/sessions/{body['id']}", headers=viewer)).status_code == 200
     await program(client, viewer, expect=403)
     await book(client, viewer, body["id"], name="Ana", expect=403)
-    response = await client.post(f"{STUDIO}/participants", json={"name": "Ana"}, headers=viewer)
+    response = await client.post(f"{STUDIO}/clients", json={"name": "Ana"}, headers=viewer)
     assert response.status_code == 403

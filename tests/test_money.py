@@ -95,7 +95,7 @@ async def test_the_book_opens_with_a_jar_a_bank_account_and_her_categories(clien
     assert "Team building" in income
     assert expense[0] == "Rent"
     assert "Team payouts (Tijana, Stefan)" in expense
-    assert len(expense) == 12
+    assert len(expense) == 14
 
     # Seeded once: a second visit adds nothing
     again, _ = await book(client, headers)
@@ -360,6 +360,9 @@ async def test_transfers_move_money_and_balances_carry_across_months(client, rea
         "expense": 3100,
         "net": 4900,
         "closing": 24900,
+        "refunds": 0,
+        "other_books": 0,
+        "adjustments": 0,
     }
 
     november = await summary(client, headers, "2026-11")
@@ -421,6 +424,9 @@ async def test_currencies_are_summed_apart_and_never_converted(client, ready):
         "expense": 40,
         "net": 10,
         "closing": 10,
+        "refunds": 0,
+        "other_books": 0,
+        "adjustments": 0,
     }
     # The jar shows a line per currency, its own first
     jar_rows = [a["currency"] for a in october["accounts"] if a["name"] == "Cash jar"]

@@ -1,9 +1,13 @@
 """
 Money — the rules an entry follows, the defaults the book starts with, and
-the sums the Money page shows.
+the sums the Money page shows: the month, the year, the balance and counts.
 
 Kept out of the routers so the maths can be read (and tested) in one place.
 Every sum is per currency; nothing is ever converted.
+
+Two books share the accounts. Balances are physical (the jar holds both
+books' money); income, expenses and the result are per book — the studio's
+unless asked otherwise. A refund is money out that reduces income.
 """
 
 import datetime as dt
@@ -17,20 +21,35 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.money import (
     AccountKind,
+    Book,
     Direction,
     EntryKind,
+    ExpenseGroup,
     MoneyAccount,
     MoneyCategory,
+    MoneyCount,
     MoneyEntry,
 )
+from app.models.sales import Sale, Voucher
+from app.models.studio import Booking, ClassSession, Client, Enrollment
+from app.models.team import TeamMember
 from app.schemas.money import (
+    AccountBalance,
     AccountMonth,
+    Balance,
+    BalanceTotals,
     CategoryMonth,
+    CountBrief,
     Counterparty,
+    CountRead,
+    CurrencyAmount,
     CurrencyTotals,
+    EntryRead,
     FlowTotals,
+    GroupMonth,
     InvoiceTotals,
     MonthSummary,
+    PayoutMonth,
     YearMonth,
     YearSummary,
 )
@@ -45,36 +64,57 @@ DEFAULT_ACCOUNTS = [
     ("Bank account", AccountKind.BANK),
 ]
 
-# (name, lucide icon, Tailwind colour) — from what her notes actually say
-DEFAULT_CATEGORIES: dict[Direction, list[tuple[str, str, str]]] = {
+G = ExpenseGroup
+
+# (name, lucide icon, Tailwind colour, expense group) — from what her notes say
+DEFAULT_CATEGORIES: dict[Direction, list[tuple[str, str, str, ExpenseGroup | None]]] = {
     Direction.INCOME: [
-        ("Workshop", "i-lucide-hand", "emerald"),
-        ("Course", "i-lucide-graduation-cap", "teal"),
-        ("Voucher", "i-lucide-ticket", "sky"),
-        ("Birthday party", "i-lucide-cake", "pink"),
-        ("Team building", "i-lucide-building-2", "indigo"),
-        ("Product sale", "i-lucide-amphora", "amber"),
-        ("Other income", "i-lucide-circle-plus", "neutral"),
+        ("Workshop", "i-lucide-hand", "emerald", None),
+        ("Course", "i-lucide-graduation-cap", "teal", None),
+        ("Voucher", "i-lucide-ticket", "sky", None),
+        ("Birthday party", "i-lucide-cake", "pink", None),
+        ("Team building", "i-lucide-building-2", "indigo", None),
+        ("Services (kiln firing…)", "i-lucide-flame", "orange", None),
+        ("Product sale", "i-lucide-amphora", "amber", None),
+        ("Other income", "i-lucide-circle-plus", "neutral", None),
     ],
     Direction.EXPENSE: [
-        ("Rent", "i-lucide-house", "red"),
-        ("Electricity & utilities", "i-lucide-zap", "yellow"),
-        ("Ads", "i-lucide-megaphone", "fuchsia"),
-        ("Clay & glazes", "i-lucide-palette", "orange"),
-        ("Tools & equipment", "i-lucide-wrench", "slate"),
-        ("Furniture & shelves", "i-lucide-armchair", "stone"),
-        ("Packaging & print (boxes, bags, business cards)", "i-lucide-package", "lime"),
-        ("Supplies (dm, Pepco, Temu…)", "i-lucide-shopping-bag", "cyan"),
-        ("Team payouts (Tijana, Stefan)", "i-lucide-users", "violet"),
-        ("Transport & fuel", "i-lucide-car", "blue"),
-        ("Food & coffee", "i-lucide-coffee", "amber"),
-        ("Other expense", "i-lucide-circle-minus", "neutral"),
+        ("Rent", "i-lucide-house", "red", G.FIXED),
+        ("Taxes & fees", "i-lucide-landmark", "slate", G.FIXED),
+        ("Electricity & utilities", "i-lucide-zap", "yellow", G.VARIABLE),
+        ("Ads", "i-lucide-megaphone", "fuchsia", G.MARKETING),
+        (
+            "Packaging & print (boxes, bags, business cards)",
+            "i-lucide-package",
+            "lime",
+            G.MARKETING,
+        ),
+        ("Clay & glazes", "i-lucide-palette", "orange", G.MATERIALS),
+        ("Tools & equipment", "i-lucide-wrench", "slate", G.MATERIALS),
+        ("Furniture & shelves", "i-lucide-armchair", "stone", G.MATERIALS),
+        ("Supplies (dm, Pepco, Temu…)", "i-lucide-shopping-bag", "cyan", G.MATERIALS),
+        ("Team payouts (Tijana, Stefan)", "i-lucide-users", "violet", G.PAYOUTS),
+        ("Profit split", "i-lucide-split", "purple", G.PAYOUTS),
+        ("Transport & fuel", "i-lucide-car", "blue", G.OTHER),
+        ("Food & coffee", "i-lucide-coffee", "amber", G.OTHER),
+        ("Other expense", "i-lucide-circle-minus", "neutral", G.OTHER),
     ],
 }
+
+# The category a count's difference is written in, made when first needed
+ADJUSTMENT_CATEGORY = "Count difference"
+
+# Links that say what an income line or a refund pays for
+PAYMENT_LINKS = ("booking_id", "enrollment_id", "voucher_id", "sale_id")
 
 
 def unprocessable(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=detail)
+
+
+def base_name(name: str) -> str:
+    """ "Supplies (dm, Pepco, Temu…)" → "supplies": seeded names carry a hint."""
+    return name.split(" (")[0].strip().lower()
 
 
 # --- Months -----------------------------------------------------------------
@@ -124,13 +164,65 @@ async def ensure_categories(session: AsyncSession) -> None:
     if await session.scalar(select(func.count()).select_from(MoneyCategory)):
         return
     for direction, rows in DEFAULT_CATEGORIES.items():
-        for order, (name, icon, color) in enumerate(rows):
+        for order, (name, icon, color, group) in enumerate(rows):
             session.add(
                 MoneyCategory(
-                    name=name, direction=direction, icon=icon, color=color, sort_order=order
+                    name=name,
+                    direction=direction,
+                    icon=icon,
+                    color=color,
+                    group=group,
+                    sort_order=order,
                 )
             )
     await session.flush()
+
+
+async def find_category(
+    session: AsyncSession, direction: Direction, names: list[str]
+) -> MoneyCategory:
+    """The first of `names` (by name without its hint, not archived) in that
+    direction; "Other income" / "Other expense"; then the first one in use.
+    Renaming a category in Money settings falls back instead of failing."""
+    await ensure_categories(session)
+    active = list(
+        (
+            await session.execute(
+                select(MoneyCategory)
+                .where(MoneyCategory.direction == direction, MoneyCategory.archived.is_(False))
+                .order_by(MoneyCategory.sort_order, MoneyCategory.name)
+            )
+        ).scalars()
+    )
+    by_name = {base_name(c.name): c for c in active}
+    other = "other income" if direction == Direction.INCOME else "other expense"
+    for name in [*names, other]:
+        if base_name(name) in by_name:
+            return by_name[base_name(name)]
+    if active:
+        return active[0]
+    raise unprocessable(f"There is no {direction.value} category in Money for this line")
+
+
+async def default_account(session: AsyncSession) -> MoneyAccount:
+    """The cash jar — the studio is mostly paid in cash; the first account in
+    use when it is gone or archived."""
+    await ensure_accounts(session)
+    active = list(
+        (
+            await session.execute(
+                select(MoneyAccount)
+                .where(MoneyAccount.archived.is_(False))
+                .order_by(MoneyAccount.sort_order, MoneyAccount.name)
+            )
+        ).scalars()
+    )
+    for account in active:
+        if account.name.lower() == "cash jar":
+            return account
+    if active:
+        return active[0]
+    raise unprocessable("There is no account in Money to put this payment in")
 
 
 # --- Lookups ----------------------------------------------------------------
@@ -222,11 +314,16 @@ async def apply_rules(
     them). Fills what was left out, then refuses what does not add up:
 
     - income and expense need a category of the same direction, and no
-      second account;
+      second account; a refund needs an income category (it reduces that
+      income);
     - a transfer needs a second account, different from the first, and no
-      category — it moves money, it is not earned or spent;
+      category — it moves money, it is not earned or spent; it has no links
+      and sits in the studio's book;
     - "needs invoice" only means something on income, and is cleared on
       anything else;
+    - only income and refunds say what they pay for (a booking, a course
+      block, a voucher or a sale — one of them); only an expense names the
+      session it was spent on or the team member it paid out to;
     - an archived account or category takes no new lines (old ones keep it);
     - nothing lands in an account before the day its book opens.
 
@@ -244,6 +341,8 @@ async def _check_entry(
         entry.to_account_id = None
     if entry.kind == EntryKind.TRANSFER and "category_id" not in touched:
         entry.category_id = None
+    if entry.book is None:
+        entry.book = Book.STUDIO
 
     account = await session.get(MoneyAccount, entry.account_id)
     if account is None:
@@ -269,25 +368,35 @@ async def _check_entry(
         if target.archived and (creating or "to_account_id" in touched):
             raise unprocessable(f"{target.name} is archived")
         accounts.append(target)
+        entry.book = Book.STUDIO
     else:
         if entry.to_account_id is not None:
             raise unprocessable("Only a transfer goes to a second account")
+        wanted = Direction.INCOME if entry.kind == EntryKind.REFUND else Direction(entry.kind)
         if entry.category_id is None:
             raise unprocessable(
-                "Pick a category for this income"
-                if entry.kind == EntryKind.INCOME
-                else "Pick a category for this expense"
+                {
+                    EntryKind.INCOME: "Pick a category for this income",
+                    EntryKind.EXPENSE: "Pick a category for this expense",
+                    EntryKind.REFUND: "Pick the income category this refund gives back",
+                }[entry.kind]
             )
         category = await session.get(MoneyCategory, entry.category_id)
         if category is None:
             raise unprocessable("That category does not exist")
-        if category.direction.value != entry.kind.value:
+        if category.direction != wanted:
+            if entry.kind == EntryKind.REFUND:
+                raise unprocessable(
+                    f"{category.name} is an expense category — a refund gives back income"
+                )
             raise unprocessable(
                 f"{category.name} is an {category.direction.value} category, "
                 f"and this line is an {entry.kind.value}"
             )
         if category.archived and (creating or "category_id" in touched):
             raise unprocessable(f"{category.name} is archived")
+
+    await _check_links(session, entry)
 
     if entry.kind != EntryKind.INCOME:
         entry.needs_invoice = False
@@ -300,6 +409,39 @@ async def _check_entry(
             )
 
 
+async def _check_links(session: AsyncSession, entry: MoneyEntry) -> None:
+    links = [name for name in PAYMENT_LINKS if getattr(entry, name) is not None]
+    if entry.kind == EntryKind.TRANSFER:
+        if links or entry.session_id or entry.team_member_id or entry.client_id:
+            raise unprocessable("A transfer is your own money moving — it is for no one")
+        return
+    if links and entry.kind not in (EntryKind.INCOME, EntryKind.REFUND):
+        raise unprocessable(
+            "Only money in (or a refund) pays for a booking, block, voucher or sale"
+        )
+    if len(links) > 1:
+        raise unprocessable(
+            "A line pays for one thing: a booking, a course block, a voucher or a sale"
+        )
+    if entry.session_id is not None and entry.kind != EntryKind.EXPENSE:
+        raise unprocessable("Only an expense is a cost of a session")
+    if entry.team_member_id is not None and entry.kind != EntryKind.EXPENSE:
+        raise unprocessable("Only an expense is paid out to the team")
+
+    for name, model, what in (
+        ("booking_id", Booking, "booking"),
+        ("enrollment_id", Enrollment, "course block"),
+        ("voucher_id", Voucher, "voucher"),
+        ("sale_id", Sale, "sale"),
+        ("session_id", ClassSession, "session"),
+        ("client_id", Client, "client"),
+        ("team_member_id", TeamMember, "team member"),
+    ):
+        value = getattr(entry, name)
+        if value is not None and await session.get(model, value) is None:
+            raise unprocessable(f"That {what} does not exist")
+
+
 # --- Search -----------------------------------------------------------------
 
 
@@ -310,7 +452,12 @@ def entry_filters(
     category_id: uuid.UUID | None = None,
     kind: EntryKind | None = None,
     q: str | None = None,
+    book: Book | None = None,
+    client_id: uuid.UUID | None = None,
+    session_id: uuid.UUID | None = None,
+    team_member_id: uuid.UUID | None = None,
 ) -> list:
+    """`book`: that book's lines, and every transfer (they belong to no book)."""
     filters = []
     if start is not None:
         filters.append(MoneyEntry.date >= start)
@@ -324,6 +471,14 @@ def entry_filters(
         filters.append(MoneyEntry.category_id == category_id)
     if kind is not None:
         filters.append(MoneyEntry.kind == kind)
+    if book is not None:
+        filters.append(or_(MoneyEntry.book == book, MoneyEntry.kind == EntryKind.TRANSFER))
+    if client_id is not None:
+        filters.append(MoneyEntry.client_id == client_id)
+    if session_id is not None:
+        filters.append(MoneyEntry.session_id == session_id)
+    if team_member_id is not None:
+        filters.append(MoneyEntry.team_member_id == team_member_id)
     if q and q.strip():
         pattern = f"%{q.strip().lower()}%"
         filters.append(
@@ -371,15 +526,19 @@ async def counterparties(
     return names[:limit]
 
 
-# --- The month --------------------------------------------------------------
+# --- Movements ----------------------------------------------------------------
 
 
 Movements = dict[tuple[uuid.UUID, str], dict[str, Decimal]]
 
 
-async def movements(session: AsyncSession, start: dt.date | None, end: dt.date) -> Movements:
-    """Per (account, currency): income, expense, transfers out and in, for
-    entries dated in [start, end) — from the very beginning when no start."""
+async def movements(
+    session: AsyncSession, start: dt.date | None, end: dt.date, book: Book | None = None
+) -> Movements:
+    """Per (account, currency): income, refunds, expense, transfers out and
+    in, for entries dated in [start, end) — from the very beginning when no
+    start. With a book, what the other book's lines moved is `other_books`
+    (signed) instead."""
     sums: Movements = defaultdict(lambda: defaultdict(Decimal))
 
     outgoing = (
@@ -387,18 +546,27 @@ async def movements(session: AsyncSession, start: dt.date | None, end: dt.date) 
             MoneyEntry.account_id,
             MoneyEntry.currency,
             MoneyEntry.kind,
+            MoneyEntry.book,
             func.sum(MoneyEntry.amount),
         )
         .where(*entry_filters(start, end))
-        .group_by(MoneyEntry.account_id, MoneyEntry.currency, MoneyEntry.kind)
+        .group_by(MoneyEntry.account_id, MoneyEntry.currency, MoneyEntry.kind, MoneyEntry.book)
     )
-    for account_id, currency, kind, total in await session.execute(outgoing):
-        field = {
-            EntryKind.INCOME: "income",
-            EntryKind.EXPENSE: "expense",
-            EntryKind.TRANSFER: "transfers_out",
-        }[EntryKind(kind)]
-        sums[(account_id, currency)][field] += Decimal(total or 0)
+    for account_id, currency, kind, entry_book, total in await session.execute(outgoing):
+        kind = EntryKind(kind)
+        total = Decimal(total or 0)
+        bucket = sums[(account_id, currency)]
+        if kind == EntryKind.TRANSFER:
+            bucket["transfers_out"] += total
+        elif book is not None and Book(entry_book) != book:
+            bucket["other_books"] += total if kind == EntryKind.INCOME else -total
+        else:
+            field = {
+                EntryKind.INCOME: "income",
+                EntryKind.EXPENSE: "expense",
+                EntryKind.REFUND: "refunds",
+            }[kind]
+            bucket[field] += total
 
     incoming = (
         select(MoneyEntry.to_account_id, MoneyEntry.currency, func.sum(MoneyEntry.amount))
@@ -417,25 +585,43 @@ def _rsd_first(item: tuple[str, object]) -> tuple[bool, str]:
 
 
 def net_of(sums: dict[str, Decimal]) -> Decimal:
-    return sums["income"] - sums["expense"] + sums["transfers_in"] - sums["transfers_out"]
+    return (
+        sums["income"]
+        - sums["refunds"]
+        - sums["expense"]
+        + sums["transfers_in"]
+        - sums["transfers_out"]
+        + sums["other_books"]
+    )
 
 
-async def month_summary(session: AsyncSession, month: str) -> MonthSummary:
-    """Per account and currency: where the month started (opening balance +
-    every movement before it), what came in, went out and moved, and where it
-    ended. Then the same per currency over all accounts — where transfers
-    cancel out — and income and expenses by category."""
-    start, end = parse_month(month)
-
-    accounts = list(
+async def _accounts(session: AsyncSession) -> list[MoneyAccount]:
+    return list(
         (
             await session.execute(
                 select(MoneyAccount).order_by(MoneyAccount.sort_order, MoneyAccount.name)
             )
         ).scalars()
     )
-    before = await movements(session, None, start)
-    during = await movements(session, start, end)
+
+
+# --- The month --------------------------------------------------------------
+
+
+async def month_summary(
+    session: AsyncSession, month: str, book: Book = Book.STUDIO
+) -> MonthSummary:
+    """Per account and currency: where the month started (opening balance +
+    every movement before it), what came in, went out and moved, and where it
+    ended. Then the same per currency over all accounts — where transfers
+    cancel out — and income and expenses by category, expenses by group, the
+    marketing total, payouts per team member. Income, expenses and the result
+    are the book's; balances are physical."""
+    start, end = parse_month(month)
+
+    accounts = await _accounts(session)
+    before = await movements(session, None, start, book)
+    during = await movements(session, start, end, book)
 
     rows: list[AccountMonth] = []
     totals: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
@@ -467,46 +653,61 @@ async def month_summary(session: AsyncSession, month: str) -> MonthSummary:
                     archived=account.archived,
                     currency=currency,
                     opening=float(opening),
-                    income=float(now["income"]),
+                    income=float(now["income"] - now["refunds"]),
+                    refunds=float(now["refunds"]),
                     expense=float(now["expense"]),
                     transfers_in=float(now["transfers_in"]),
                     transfers_out=float(now["transfers_out"]),
+                    other_books=float(now["other_books"]),
                     closing=float(closing),
                 )
             )
             bucket = totals[currency]
             bucket["opening"] += opening
-            bucket["income"] += now["income"]
+            bucket["income"] += now["income"] - now["refunds"]
+            bucket["refunds"] += now["refunds"]
             bucket["expense"] += now["expense"]
+            bucket["other_books"] += now["other_books"]
             bucket["closing"] += closing
 
-    # --- By category
+    in_book = [
+        *entry_filters(start, end),
+        MoneyEntry.kind != EntryKind.TRANSFER,
+        MoneyEntry.book == book,
+    ]
+
+    # --- By category: income net of refunds
     by_category = await session.execute(
         select(
             MoneyEntry.category_id,
             MoneyEntry.currency,
+            MoneyEntry.kind,
             func.sum(MoneyEntry.amount),
             func.count(),
         )
-        .where(*entry_filters(start, end), MoneyEntry.kind != EntryKind.TRANSFER)
-        .group_by(MoneyEntry.category_id, MoneyEntry.currency)
+        .where(*in_book)
+        .group_by(MoneyEntry.category_id, MoneyEntry.currency, MoneyEntry.kind)
     )
-    category_rows = [
-        (cid, currency, Decimal(total or 0), count) for cid, currency, total, count in by_category
-    ]
+    amounts: dict[tuple[uuid.UUID, str], Decimal] = defaultdict(Decimal)
+    counts: dict[tuple[uuid.UUID, str], int] = defaultdict(int)
+    for cid, currency, kind, total, count in by_category:
+        sign = -1 if EntryKind(kind) == EntryKind.REFUND else 1
+        amounts[(cid, currency)] += sign * Decimal(total or 0)
+        counts[(cid, currency)] += count
     categories = {
         c.id: c
         for c in (
             await session.execute(
-                select(MoneyCategory).where(
-                    MoneyCategory.id.in_({cid for cid, *_ in category_rows})
-                )
+                select(MoneyCategory).where(MoneyCategory.id.in_({cid for cid, _ in amounts}))
             )
         ).scalars()
     }
     flow: dict[tuple[Direction, str], Decimal] = defaultdict(Decimal)
-    for cid, currency, total, _ in category_rows:
+    for (cid, currency), total in amounts.items():
         flow[(categories[cid].direction, currency)] += total
+
+    def share(part: Decimal, whole: Decimal) -> float:
+        return float(part / whole) if whole else 0.0
 
     category_months = sorted(
         (
@@ -516,14 +717,13 @@ async def month_summary(session: AsyncSession, month: str) -> MonthSummary:
                 direction=categories[cid].direction,
                 color=categories[cid].color,
                 icon=categories[cid].icon,
+                group=categories[cid].group,
                 currency=currency,
                 amount=float(total),
-                count=count,
-                share=float(total / flow[(categories[cid].direction, currency)])
-                if flow[(categories[cid].direction, currency)]
-                else 0.0,
+                count=counts[(cid, currency)],
+                share=share(total, flow[(categories[cid].direction, currency)]),
             )
-            for cid, currency, total, count in category_rows
+            for (cid, currency), total in amounts.items()
         ),
         key=lambda row: (
             row.direction != Direction.INCOME,
@@ -533,22 +733,113 @@ async def month_summary(session: AsyncSession, month: str) -> MonthSummary:
         ),
     )
 
+    # --- Expenses by group
+    group_sums: dict[tuple[ExpenseGroup, str], list] = defaultdict(lambda: [ZERO, 0])
+    for (cid, currency), total in amounts.items():
+        category = categories[cid]
+        if category.direction != Direction.EXPENSE:
+            continue
+        bucket = group_sums[(category.group or ExpenseGroup.OTHER, currency)]
+        bucket[0] += total
+        bucket[1] += counts[(cid, currency)]
+    order = list(ExpenseGroup)
+    groups = sorted(
+        (
+            GroupMonth(
+                group=group,
+                currency=currency,
+                amount=float(total),
+                count=count,
+                share=share(total, flow[(Direction.EXPENSE, currency)]),
+            )
+            for (group, currency), (total, count) in group_sums.items()
+        ),
+        key=lambda row: (row.currency != "RSD", row.currency, order.index(row.group)),
+    )
+    marketing = [
+        CurrencyAmount(currency=row.currency, amount=row.amount)
+        for row in groups
+        if row.group == ExpenseGroup.MARKETING
+    ]
+
+    # --- Payouts per team member
+    payout_rows = await session.execute(
+        select(
+            MoneyEntry.team_member_id,
+            MoneyEntry.currency,
+            func.sum(MoneyEntry.amount),
+            func.count(),
+        )
+        .join(MoneyCategory, MoneyCategory.id == MoneyEntry.category_id)
+        .where(
+            *in_book,
+            MoneyEntry.kind == EntryKind.EXPENSE,
+            or_(
+                MoneyCategory.group == ExpenseGroup.PAYOUTS,
+                MoneyEntry.team_member_id.is_not(None),
+            ),
+        )
+        .group_by(MoneyEntry.team_member_id, MoneyEntry.currency)
+    )
+    payout_rows = list(payout_rows)
+    team = {
+        t.id: t
+        for t in (
+            await session.execute(
+                select(TeamMember).where(
+                    TeamMember.id.in_({tid for tid, *_ in payout_rows if tid is not None})
+                )
+            )
+        ).scalars()
+    }
+    payouts = sorted(
+        (
+            PayoutMonth(
+                team_member_id=tid,
+                name=team[tid].name if tid is not None else "Not assigned",
+                currency=currency,
+                amount=float(total or 0),
+                count=count,
+            )
+            for tid, currency, total, count in payout_rows
+        ),
+        key=lambda row: (
+            row.team_member_id is None,
+            team[row.team_member_id].sort_order if row.team_member_id else 0,
+            row.currency != "RSD",
+        ),
+    )
+
+    # --- Count differences, to explain
+    adjustments = await session.execute(
+        select(MoneyEntry.currency, MoneyEntry.kind, func.sum(MoneyEntry.amount))
+        .where(*in_book, MoneyEntry.count_id.is_not(None))
+        .group_by(MoneyEntry.currency, MoneyEntry.kind)
+    )
+    adjusted: dict[str, Decimal] = defaultdict(Decimal)
+    for currency, kind, total in adjustments:
+        sign = 1 if EntryKind(kind) == EntryKind.INCOME else -1
+        adjusted[currency] += sign * Decimal(total or 0)
+
     # --- Owed an invoice
     invoices = await session.execute(
         select(MoneyEntry.currency, func.sum(MoneyEntry.amount), func.count())
-        .where(*entry_filters(start, end), MoneyEntry.needs_invoice.is_(True))
+        .where(*in_book, MoneyEntry.needs_invoice.is_(True))
         .group_by(MoneyEntry.currency)
     )
 
     entry_count = (
         await session.scalar(
-            select(func.count()).select_from(MoneyEntry).where(*entry_filters(start, end))
+            select(func.count())
+            .select_from(MoneyEntry)
+            .where(*entry_filters(start, end, book=book))
         )
         or 0
     )
 
     return MonthSummary(
         month=month_key(start),
+        book=book,
         start=start,
         end=end - dt.timedelta(days=1),
         accounts=rows,
@@ -557,13 +848,19 @@ async def month_summary(session: AsyncSession, month: str) -> MonthSummary:
                 currency=currency,
                 opening=float(sums["opening"]),
                 income=float(sums["income"]),
+                refunds=float(sums["refunds"]),
                 expense=float(sums["expense"]),
                 net=float(sums["income"] - sums["expense"]),
+                other_books=float(sums["other_books"]),
+                adjustments=float(adjusted.get(currency, ZERO)),
                 closing=float(sums["closing"]),
             )
             for currency, sums in sorted(totals.items(), key=_rsd_first)
         ],
         categories=category_months,
+        groups=groups,
+        marketing=marketing,
+        payouts=payouts,
         to_invoice=[
             InvoiceTotals(currency=currency, amount=float(total or 0), count=count)
             for currency, total, count in invoices
@@ -572,13 +869,17 @@ async def month_summary(session: AsyncSession, month: str) -> MonthSummary:
     )
 
 
-async def year_summary(session: AsyncSession, year: int) -> YearSummary:
-    """Twelve months of income, expenses and net, per currency. Transfers
-    are not income or expense, so they are not here."""
+async def year_summary(session: AsyncSession, year: int, book: Book = Book.STUDIO) -> YearSummary:
+    """Twelve months of income (net of refunds), expenses and net, per
+    currency, in one book. Transfers are not income or expense."""
     start, end = dt.date(year, 1, 1), dt.date(year + 1, 1, 1)
     result = await session.execute(
         select(MoneyEntry.date, MoneyEntry.kind, MoneyEntry.currency, func.sum(MoneyEntry.amount))
-        .where(*entry_filters(start, end), MoneyEntry.kind != EntryKind.TRANSFER)
+        .where(
+            *entry_filters(start, end),
+            MoneyEntry.kind != EntryKind.TRANSFER,
+            MoneyEntry.book == book,
+        )
         .group_by(MoneyEntry.date, MoneyEntry.kind, MoneyEntry.currency)
     )
 
@@ -586,7 +887,12 @@ async def year_summary(session: AsyncSession, year: int) -> YearSummary:
         lambda: defaultdict(lambda: defaultdict(Decimal))
     )
     for day, kind, currency, total in result:
-        months[day.month][currency][EntryKind(kind).value] += Decimal(total or 0)
+        kind = EntryKind(kind)
+        total = Decimal(total or 0)
+        if kind == EntryKind.REFUND:
+            months[day.month][currency]["income"] -= total
+        else:
+            months[day.month][currency][kind.value] += total
 
     def flows(by_currency: dict[str, dict[str, Decimal]]) -> list[FlowTotals]:
         return [
@@ -607,9 +913,209 @@ async def year_summary(session: AsyncSession, year: int) -> YearSummary:
 
     return YearSummary(
         year=year,
+        book=book,
         months=[
             YearMonth(month=f"{year:04d}-{month:02d}", totals=flows(months.get(month, {})))
             for month in range(1, 13)
         ],
         totals=flows(whole),
     )
+
+
+# --- Balance and counts ------------------------------------------------------
+
+
+async def balances_on(session: AsyncSession, day: dt.date) -> dict[tuple[uuid.UUID, str], Decimal]:
+    """What every account holds per currency at the end of `day`: its opening
+    balance (once its book has opened) plus every line of every book up to
+    and including that day."""
+    sums = await movements(session, None, day + dt.timedelta(days=1))
+    balances: dict[tuple[uuid.UUID, str], Decimal] = defaultdict(Decimal)
+    for key, moved in sums.items():
+        balances[key] += net_of(moved)
+    for account in await _accounts(session):
+        if account.opening_date <= day:
+            balances[(account.id, account.currency)] += account.opening_balance
+    return balances
+
+
+def _count_brief(count: MoneyCount) -> CountBrief:
+    return CountBrief(
+        id=count.id,
+        date=count.date,
+        counted=float(count.counted),
+        expected=float(count.expected),
+        difference=float(count.counted - count.expected),
+    )
+
+
+async def balance(session: AsyncSession, day: dt.date) -> Balance:
+    """Where the money is: each account per currency, then per currency the
+    cash (jar and wallets), the bank, the rest and the total."""
+    await ensure_accounts(session)
+    accounts = await _accounts(session)
+    balances = await balances_on(session, day)
+
+    last_counts: dict[tuple[uuid.UUID, str], MoneyCount] = {}
+    for count in (
+        await session.execute(
+            select(MoneyCount)
+            .where(MoneyCount.date <= day)
+            .order_by(MoneyCount.date, MoneyCount.created_at)
+        )
+    ).scalars():
+        last_counts[(count.account_id, count.currency)] = count
+
+    rows: list[AccountBalance] = []
+    totals: dict[str, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    for account in accounts:
+        currencies = {c for (aid, c) in balances if aid == account.id}
+        if account.opening_date <= day:
+            currencies.add(account.currency)
+        for currency in sorted(currencies, key=lambda c: (c != account.currency, c)):
+            amount = balances.get((account.id, currency), ZERO)
+            if account.archived and not amount:
+                continue
+            count = last_counts.get((account.id, currency))
+            rows.append(
+                AccountBalance(
+                    account_id=account.id,
+                    name=account.name,
+                    kind=account.kind,
+                    archived=account.archived,
+                    currency=currency,
+                    balance=float(amount),
+                    last_count=_count_brief(count) if count else None,
+                )
+            )
+            where = {
+                AccountKind.CASH: "cash",
+                AccountKind.WALLET: "cash",
+                AccountKind.BANK: "bank",
+            }.get(account.kind, "other")
+            totals[currency][where] += amount
+            totals[currency]["total"] += amount
+
+    return Balance(
+        date=day,
+        accounts=rows,
+        totals=[
+            BalanceTotals(
+                currency=currency,
+                cash=float(sums["cash"]),
+                bank=float(sums["bank"]),
+                other=float(sums["other"]),
+                total=float(sums["total"]),
+            )
+            for currency, sums in sorted(totals.items(), key=_rsd_first)
+        ],
+    )
+
+
+async def adjustment_category(session: AsyncSession, direction: Direction) -> MoneyCategory:
+    """ "Count difference", in income (more was there) or expense (less was):
+    made the first time it is needed, brought back if archived."""
+    found = await session.scalar(
+        select(MoneyCategory).where(
+            func.lower(MoneyCategory.name) == ADJUSTMENT_CATEGORY.lower(),
+            MoneyCategory.direction == direction,
+        )
+    )
+    if found is None:
+        last = await session.scalar(
+            select(func.max(MoneyCategory.sort_order)).where(MoneyCategory.direction == direction)
+        )
+        found = MoneyCategory(
+            name=ADJUSTMENT_CATEGORY,
+            direction=direction,
+            icon="i-lucide-scale",
+            color="neutral",
+            group=ExpenseGroup.OTHER if direction == Direction.EXPENSE else None,
+            sort_order=(last or 0) + 1,
+        )
+        session.add(found)
+        await session.flush()
+    found.archived = False
+    return found
+
+
+async def count_read(session: AsyncSession, count: MoneyCount) -> CountRead:
+    account = await session.get(MoneyAccount, count.account_id)
+    entry = await session.scalar(select(MoneyEntry).where(MoneyEntry.count_id == count.id))
+    return CountRead(
+        id=count.id,
+        account_id=count.account_id,
+        account_name=account.name,
+        date=count.date,
+        currency=count.currency,
+        counted=float(count.counted),
+        expected=float(count.expected),
+        difference=float(count.counted - count.expected),
+        note=count.note,
+        entry=EntryRead.model_validate(entry) if entry else None,
+        created_at=count.created_at,
+    )
+
+
+async def record_count(
+    session: AsyncSession,
+    account: MoneyAccount,
+    day: dt.date,
+    currency: str,
+    counted: Decimal,
+    note: str | None,
+    user_id: uuid.UUID | None,
+) -> MoneyCount:
+    """She counted the jar: the book expected what the account held at the
+    end of that day; the difference is written as a "Count difference" line
+    on that day, in the studio's book, pointing at the count — income when
+    more was there, an expense when less. She can explain it later (edit the
+    line, or add the missing ones and count again)."""
+    if account.archived:
+        raise unprocessable(f"{account.name} is archived")
+    if day < account.opening_date:
+        raise unprocessable(
+            f"The book of {account.name} opens on {account.opening_date.isoformat()} — "
+            "a count before that has nothing to compare with"
+        )
+    expected = (await balances_on(session, day)).get((account.id, currency), ZERO)
+    count = MoneyCount(
+        account_id=account.id,
+        date=day,
+        currency=currency,
+        counted=counted,
+        expected=expected,
+        note=note,
+        created_by_id=user_id,
+    )
+    session.add(count)
+    await session.flush()
+
+    difference = counted - expected
+    if difference:
+        direction = Direction.INCOME if difference > 0 else Direction.EXPENSE
+        category = await adjustment_category(session, direction)
+        entry = MoneyEntry(
+            date=day,
+            kind=EntryKind(direction.value),
+            amount=abs(difference),
+            currency=currency,
+            account_id=account.id,
+            category_id=category.id,
+            book=Book.STUDIO,
+            count_id=count.id,
+            note=(
+                f"Count: {counted:,.0f} counted, {expected:,.0f} expected"
+                + (f" · {note}" if note else "")
+            ),
+            created_by_id=user_id,
+        )
+        await apply_rules(
+            session,
+            entry,
+            {"date", "kind", "amount", "currency", "account_id", "category_id"},
+            creating=True,
+        )
+        session.add(entry)
+        await session.flush()
+    return count

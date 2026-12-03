@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
 
-from app.models.money import AccountKind, Direction, EntryKind
+from app.models.money import AccountKind, Book, Direction, EntryKind, ExpenseGroup
 from app.schemas.common import Currency, PositiveMoney
 
 
@@ -69,6 +69,8 @@ class CategoryFields(BaseModel):
     direction: Direction | None = None
     color: str | None = Field(default=None, max_length=30)
     icon: str | None = Field(default=None, max_length=60)
+    # Expense categories only; a new expense category without one is `other`
+    group: ExpenseGroup | None = None
     archived: bool | None = None
     sort_order: int | None = None
 
@@ -95,6 +97,7 @@ class CategoryRead(BaseModel):
     direction: Direction
     color: str | None
     icon: str | None
+    group: ExpenseGroup | None
     archived: bool
     sort_order: int
 
@@ -113,6 +116,17 @@ class EntryFields(BaseModel):
     counterparty: str | None = Field(default=None, max_length=255)
     note: str | None = Field(default=None, max_length=2000)
     needs_invoice: bool | None = None
+    book: Book | None = None
+    # Who paid (a client profile) and, for a payout, which of the team
+    client_id: uuid.UUID | None = None
+    team_member_id: uuid.UUID | None = None
+    # What an income line or a refund pays for — at most one
+    booking_id: uuid.UUID | None = None
+    enrollment_id: uuid.UUID | None = None
+    voucher_id: uuid.UUID | None = None
+    sale_id: uuid.UUID | None = None
+    # The session (an event) an expense was spent on
+    session_id: uuid.UUID | None = None
 
     @field_validator("counterparty", "note")
     @classmethod
@@ -121,7 +135,8 @@ class EntryFields(BaseModel):
 
 
 class EntryCreate(EntryFields):
-    """A missing date is today in Belgrade; a missing currency the account's."""
+    """A missing date is today in Belgrade; a missing currency the account's;
+    a missing book the studio's."""
 
     kind: EntryKind
     amount: PositiveMoney
@@ -146,6 +161,16 @@ class EntryRead(BaseModel):
     counterparty: str | None
     note: str | None
     needs_invoice: bool
+    book: Book
+    client_id: uuid.UUID | None
+    team_member_id: uuid.UUID | None
+    booking_id: uuid.UUID | None
+    enrollment_id: uuid.UUID | None
+    voucher_id: uuid.UUID | None
+    sale_id: uuid.UUID | None
+    session_id: uuid.UUID | None
+    # Set on an adjustment: the count it is the difference of
+    count_id: uuid.UUID | None
     created_by_id: uuid.UUID | None
     created_at: dt.datetime
     updated_at: dt.datetime
@@ -172,7 +197,12 @@ class Counterparty(BaseModel):
 
 class AccountMonth(BaseModel):
     """One account in one currency over one month. Opening is the opening
-    balance plus every movement before the month; closing adds the month."""
+    balance plus every movement before the month; closing adds the month.
+
+    Balances are physical — the jar holds both books' money — so
+    `other_books` is what the other book's lines moved (signed), and
+    closing = opening + income − expense + transfers in − transfers out +
+    other_books. `income` is already net of `refunds`."""
 
     account_id: uuid.UUID
     name: str
@@ -181,18 +211,27 @@ class AccountMonth(BaseModel):
     currency: str
     opening: float
     income: float
+    refunds: float
     expense: float
     transfers_in: float
     transfers_out: float
+    other_books: float
     closing: float
 
 
 class CurrencyTotals(BaseModel):
+    """`income` is net of `refunds`; `net` = income − expense (the book's
+    result); `closing` is physical (every book)."""
+
     currency: str
     opening: float
     income: float
+    refunds: float
     expense: float
     net: float
+    other_books: float
+    # Count differences (in income and expense above), to explain
+    adjustments: float
     closing: float
 
 
@@ -202,11 +241,38 @@ class CategoryMonth(BaseModel):
     direction: Direction
     color: str | None
     icon: str | None
+    group: ExpenseGroup | None
     currency: str
+    # Income categories: net of refunds
     amount: float
     count: int
     # Of the month's income (or expenses) in that currency, 0–1
     share: float
+
+
+class GroupMonth(BaseModel):
+    """Expenses of one group in one currency."""
+
+    group: ExpenseGroup
+    currency: str
+    amount: float
+    count: int
+    share: float
+
+
+class CurrencyAmount(BaseModel):
+    currency: str
+    amount: float
+
+
+class PayoutMonth(BaseModel):
+    """Payout lines of the month per team member (null: not assigned)."""
+
+    team_member_id: uuid.UUID | None
+    name: str
+    currency: str
+    amount: float
+    count: int
 
 
 class InvoiceTotals(BaseModel):
@@ -217,11 +283,16 @@ class InvoiceTotals(BaseModel):
 
 class MonthSummary(BaseModel):
     month: str
+    book: Book
     start: dt.date
     end: dt.date  # the last day of the month
     accounts: list[AccountMonth]
     totals: list[CurrencyTotals]
     categories: list[CategoryMonth]
+    groups: list[GroupMonth]
+    # The marketing group on its own: "how much goes into marketing"
+    marketing: list[CurrencyAmount]
+    payouts: list[PayoutMonth]
     # Income marked "needs invoice" this month (for Fakturify, later)
     to_invoice: list[InvoiceTotals]
     entry_count: int
@@ -241,5 +312,78 @@ class YearMonth(BaseModel):
 
 class YearSummary(BaseModel):
     year: int
+    book: Book
     months: list[YearMonth]
     totals: list[FlowTotals]
+
+
+# --- Balance and counts ---------------------------------------------------------
+
+
+class CountBrief(BaseModel):
+    id: uuid.UUID
+    date: dt.date
+    counted: float
+    expected: float
+    difference: float
+
+
+class AccountBalance(BaseModel):
+    account_id: uuid.UUID
+    name: str
+    kind: AccountKind
+    archived: bool
+    currency: str
+    balance: float
+    # The last count of this account in this currency, on or before the date
+    last_count: CountBrief | None = None
+
+
+class BalanceTotals(BaseModel):
+    """Cash = the jar and wallets; bank = bank accounts; other = the rest."""
+
+    currency: str
+    cash: float
+    bank: float
+    other: float
+    total: float
+
+
+class Balance(BaseModel):
+    """Where the money is at the end of `date` — every book (it is physical)."""
+
+    date: dt.date
+    accounts: list[AccountBalance]
+    totals: list[BalanceTotals]
+
+
+class CountCreate(BaseModel):
+    """A missing date is today; a missing currency the account's."""
+
+    account_id: uuid.UUID
+    # An overdrawn bank account counts below zero
+    counted: Decimal = Field(max_digits=12, decimal_places=2)
+    date: dt.date | None = None
+    currency: Currency | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("note")
+    @classmethod
+    def _blank(cls, value: str | None) -> str | None:
+        return _blank_is_none(value)
+
+
+class CountRead(BaseModel):
+    id: uuid.UUID
+    account_id: uuid.UUID
+    account_name: str
+    date: dt.date
+    currency: str
+    counted: float
+    expected: float
+    # counted − expected: above zero more was there than the book said
+    difference: float
+    note: str | None
+    # The adjustment line written for the difference (none when it matched)
+    entry: EntryRead | None
+    created_at: dt.datetime

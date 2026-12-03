@@ -28,6 +28,11 @@ python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 ```
 
 Migrations: `alembic revision --autogenerate -m "..."` → review → `alembic upgrade head`.
+Never edit a migration that exists — add a new one. A migration keeps her
+rows (move the data, don't drop it) and its downgrade works;
+`tests/test_migrations.py` seeds first-version rows in a throwaway Postgres
+database and runs upgrade → `alembic check` → downgrade → upgrade (skipped
+when Postgres on :5438 is not up).
 
 ## Layout
 
@@ -42,22 +47,55 @@ Layers: `app/models` → `app/schemas` → `app/api/routes` → `app/services`.
   helper mirrors it — keep the two in step.
 - **workspace** — workspace branding/rename served to the frontend shell.
 - **money** — the studio's cash book (`/money/*`): accounts (Cash jar, Bank
-  account — seeded on first read), categories (seeded in English), entries
-  (income / expense / transfer between accounts), the month's balances per
-  account and currency, income and expenses by category, the year by month,
-  counterparty suggestions. Rules and sums in `app/services/money.py`; "today"
-  is Belgrade's (`app/core/clock.py`). Model and decisions:
-  `../studio3tacke/docs/domain.md`.
-- **studio** — programs, sessions and who comes (`/studio/*`): programs
-  (workshop / course, the price, places and length sessions start from),
-  sessions (`studio_sessions`, model `ClassSession`; stored in UTC, sent and
-  read on Belgrade's clock; `sessions/series` makes a course's weeks at
-  once), participants (profiles, never accounts; visits, last visit and
-  "regular" worked out from bookings, never stored), bookings (status, price,
-  paid). Marking a booking paid writes an income line in Money (Workshop or
-  Course, the cash jar) and links it; unmarking deletes that line. Over
-  capacity warns, never blocks. Rules and stats in `app/services/studio.py`
-  (the database session is `db` there: "session" is a class session).
+  account — seeded on first read; kinds cash / bank / wallet / other),
+  categories (seeded in English; an expense has a **group**: fixed, variable,
+  materials, marketing, payouts, other), entries (income / expense /
+  transfer / **refund**), each in a **book** (`studio` or `radnja` — the
+  shop; accounts are physical and hold both). An entry can point at what it
+  pays for (`booking_id`, `enrollment_id`, `voucher_id`, `sale_id`), the
+  session it was spent on (`session_id`), the client, the team member a
+  payout went to, or the jar count that wrote it. The month (per book):
+  balances per account and currency (`other_books` carries the other book's
+  movements), income net of refunds, by category and by expense group,
+  marketing, payouts per person; the year by month; `/money/balance` (where
+  the money is on a day) and `/money/counts` (a counted jar: the difference
+  becomes a "Count difference" line). Rules and sums in
+  `app/services/money.py`; "today" is Belgrade's (`app/core/clock.py`).
+- **team** — Milica, Tijana, Stefan (`/team`, seeded): who ran a session
+  (`studio_session_team`, many-to-many) and who a payout went to. Profiles,
+  not users.
+- **studio** — programs, sessions, clients, group bookings (`/studio/*`,
+  `app/api/routes/studio.py`): programs (workshop / course / event (with an
+  event type) / service; adult and child price; a course's
+  `classes_per_block`), sessions (`studio_sessions`, model `ClassSession`;
+  stored in UTC, sent and read on Belgrade's clock; `sessions/series` makes a
+  course's weeks at once; moving one with people on it keeps
+  `rescheduled_from`), clients (people and companies; profiles, never
+  accounts; stats worked out on every read), bookings (a payer, seats for
+  adults and children, named attendees, prices, a discount and a total;
+  moved with history, cancelled in part with a refund). **Paid is never
+  stored**: it is the sum of the Money lines pointing at the thing, net of
+  refunds, plus vouchers redeemed on it (`app/services/payments.py`). The
+  first version's `/bookings/{id}/pay` still writes the line. Over capacity
+  warns, never blocks. Rules in `app/services/studio.py` (the database
+  session is `db` there: "session" is a class session) and
+  `app/services/clients.py`.
+- **courses** — course blocks (`/studio/enrollments`): N classes (4 by
+  default) bought at once for one or more members; each class is a booking
+  pointing at the block, so used / left / to schedule are counted from them
+  and a cancelled class can be made up (`app/services/enrollments.py`).
+- **events** — team buildings and birthdays (`/studio/events`): a session +
+  the orderer's booking + advances in one request; costs are expenses
+  pointing at the session; result = paid − costs (`app/services/events.py`).
+- **sales** — vouchers (`/studio/vouchers`: sold = income, redeemed = no new
+  money), sales points (the studio + shops), products and sales
+  (`/studio/sales`: a piece, or a service such as kiln firing)
+  (`app/services/vouchers.py`, `app/services/sales.py`).
+- **payments** — `POST /studio/payments` and `POST /studio/refunds`: money
+  in or back for one booking / block / voucher / sale, after the fact. The
+  flows that create a thing take their payment in the same request.
+
+  Every endpoint, shape and flow: `docs/api-v1.md`.
 - **invoices** — a read-only mirror of Milica's Fakturify invoices
   (`/invoices/*`, `/integrations/fakturify/status`): `POST /invoices/sync`
   upserts by Fakturify's id, the list filters by year/month/status/q/linked,

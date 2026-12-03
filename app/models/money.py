@@ -3,10 +3,24 @@ Money — the studio's cash book.
 
 Milica keeps it today as running lines in her phone's Notes ("+8000 radionica",
 "-3100 reklame", "podigla 10000", "vraćeno u teglu"). Every line becomes an
-entry: money in, money out, or money moved between two of her own places (the
-cash jar, the bank account, her wallet). Balances are never stored — they are
-the opening balance plus every entry since, worked out in
-`app/services/money.py`.
+entry: money in, money out, money given back (a refund), or money moved
+between two of her own places (the cash jar, the bank account, her wallet).
+Balances are never stored — they are the opening balance plus every entry
+since, worked out in `app/services/money.py`.
+
+v1 adds:
+
+- **Books.** Every line is in the studio's book or the radnja's (Milica's sole
+  proprietorship: its tax, its own costs). Accounts are physical places and
+  hold both; profit is per book.
+- **What a line pays for.** An income line (or a refund) may point at the
+  booking, course block, voucher or sale it pays for; an expense at the
+  session (an event) it was spent on and at the team member it paid out to.
+- **Expense groups** on categories: fixed, variable, materials, marketing,
+  payouts, other.
+- **Counts.** "5 Apr: counted 74 000" — a count of an account on a day; the
+  difference from what the book expected is written as an adjustment line
+  that points back at the count.
 
 Workspace-wide rows: there is one studio, so no owner column.
 """
@@ -29,7 +43,8 @@ def _enum(enum_cls: type[enum.Enum], name: str) -> Enum:
 class AccountKind(enum.StrEnum):
     CASH = "cash"  # the jar in the studio ("tegla")
     BANK = "bank"  # the current account ("račun")
-    OTHER = "other"  # her wallet, a card, anything else
+    WALLET = "wallet"  # cash Milica holds for the studio ("27 u novčaniku")
+    OTHER = "other"  # a card, anything else
 
 
 class Direction(enum.StrEnum):
@@ -43,6 +58,26 @@ class EntryKind(enum.StrEnum):
     # Her own money changing place: "podigla" (bank → jar), "vraćeno u
     # teglu". Moves a balance, is neither income nor expense.
     TRANSFER = "transfer"
+    # Money given back to a customer ("one couldn't come, we refunded her
+    # 4000"). Leaves the account and reduces the income of its (income)
+    # category — never a silent edit of the payment.
+    REFUND = "refund"
+
+
+class Book(enum.StrEnum):
+    STUDIO = "studio"  # the studio's own book — every view starts here
+    RADNJA = "radnja"  # Milica's sole proprietorship: its tax, its own costs
+
+
+class ExpenseGroup(enum.StrEnum):
+    """How she reads her expenses — "how much goes into marketing"."""
+
+    FIXED = "fixed"  # rent, the radnja's tax
+    VARIABLE = "variable"  # electricity, kiln firing costs
+    MATERIALS = "materials"  # clay, glazes, tools, supplies (dm, Pepco, Temu, Jysk…)
+    MARKETING = "marketing"  # ads, promotion, business cards, print
+    PAYOUTS = "payouts"  # to Milica, Tijana, Stefan: wages and profit split
+    OTHER = "other"
 
 
 class MoneyAccount(UUIDMixin, TimestampMixin, Base):
@@ -84,6 +119,10 @@ class MoneyCategory(UUIDMixin, TimestampMixin, Base):
     # Optional decoration: a Tailwind palette name ("emerald") and a lucide icon
     color: Mapped[str | None] = mapped_column(String(30))
     icon: Mapped[str | None] = mapped_column(String(60))
+    # Expense categories only: the group the month breaks down by
+    group: Mapped[ExpenseGroup | None] = mapped_column(
+        "expense_group", _enum(ExpenseGroup, "money_expense_group")
+    )
 
     archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -124,7 +163,67 @@ class MoneyEntry(UUIDMixin, TimestampMixin, Base):
     # Fakturify. Only a flag for now — nothing is sent anywhere.
     needs_invoice: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
+    book: Mapped[Book] = mapped_column(
+        _enum(Book, "money_book"), default=Book.STUDIO, server_default="studio", nullable=False
+    )
+
+    # Who paid (or was paid back), as a client profile. The counterparty
+    # text stays what is shown in the ledger.
+    client_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("studio_clients.id", ondelete="RESTRICT"), index=True
+    )
+    # A payout: which of the team it went to
+    team_member_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("team_members.id", ondelete="RESTRICT"), index=True
+    )
+
+    # What an income line (or a refund) pays for — at most one of these.
+    # SET NULL: the line is the money and outlives what it was for.
+    booking_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("studio_bookings.id", ondelete="SET NULL"), index=True
+    )
+    enrollment_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("studio_enrollments.id", ondelete="SET NULL"), index=True
+    )
+    voucher_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("studio_vouchers.id", ondelete="SET NULL"), index=True
+    )
+    sale_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("studio_sales.id", ondelete="SET NULL"), index=True
+    )
+    # An expense spent on a session — an event's materials, a team
+    # building's lunch — so the event shows what it earned
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("studio_sessions.id", ondelete="SET NULL"), index=True
+    )
+    # The count this line is the difference of (an adjustment)
+    count_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("money_counts.id", ondelete="CASCADE"), index=True
+    )
+
     # Whoever typed it; the line outlives the account that wrote it
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True
+    )
+
+
+class MoneyCount(UUIDMixin, TimestampMixin, Base):
+    """She counted an account on a day: "5.4. izbrojano 74000". `expected`
+    is what the book said at the end of that day, before the count; the
+    difference (counted − expected) is written as an adjustment line
+    (`money_entries.count_id`) she can explain later."""
+
+    __tablename__ = "money_counts"
+
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("money_accounts.id", ondelete="RESTRICT"), index=True, nullable=False
+    )
+    date: Mapped[dt.date] = mapped_column(Date, index=True, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), default="RSD", nullable=False)
+    # An overdrawn bank account counts below zero
+    counted: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    expected: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    note: Mapped[str | None] = mapped_column(Text)
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), index=True
     )

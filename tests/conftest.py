@@ -57,8 +57,13 @@ async def session(engine) -> AsyncGenerator[AsyncSession, None]:
 @pytest.fixture
 async def client(session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
     async def override_get_session() -> AsyncGenerator[AsyncSession, None]:
-        yield session
-        await session.commit()
+        # Like the real one: a refused request leaves nothing behind
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
 
     app.dependency_overrides[get_session] = override_get_session
 

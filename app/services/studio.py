@@ -1,7 +1,7 @@
 """
 Studio — the rules a session and a booking follow, the counts the agenda
-shows, a participant's stats, and the bridge to Money (a paid booking becomes
-an income line).
+shows, and the flows: book a group (with a payment and vouchers at once),
+move a booking, cancel part of a group with a refund.
 
 Kept out of the router so it can be read (and tested) in one place. The
 database session is called `db` here and in the router: "session" is a class
@@ -10,6 +10,9 @@ session in this module.
 Times: stored in UTC, shown in Belgrade's time. A time that arrives without
 an offset is Belgrade's (`from_wire`); one read back without an offset — SQLite
 in the tests drops it — is UTC (`from_db`).
+
+Money: a booking's total is seats × price per seat − discount, kept in step
+here. What was paid is never stored on it — see `app/services/payments.py`.
 """
 
 import datetime as dt
@@ -22,43 +25,44 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
-from app.models.money import Direction, EntryKind, MoneyAccount, MoneyCategory, MoneyEntry
+from app.models.money import EntryKind, MoneyEntry
 from app.models.studio import (
     Booking,
+    BookingAttendee,
+    BookingMove,
     BookingStatus,
     ClassSession,
-    Participant,
+    Client,
     Program,
-    ProgramKind,
     SessionStatus,
 )
-from app.models.user import User
+from app.models.team import DEFAULT_TEAM
 from app.schemas.studio import (
+    AttendeeIn,
+    AttendeeRead,
+    BookingCancel,
+    BookingCreate,
     BookingPay,
     BookingRead,
-    CurrencyAmount,
-    ParticipantStats,
+    EntryBrief,
+    MoveRead,
+    PaymentIn,
     ProgramBrief,
+    RefundIn,
     SessionDetail,
+    SessionMoney,
     SessionRead,
-    Visit,
+    VoucherBrief,
 )
-from app.services import money as money_service
+from app.services import clients as client_service
+from app.services import payments
+from app.services import team as team_service
+from app.services import vouchers as voucher_service
 from app.services.money import unprocessable
 
 UTC = dt.UTC
-
-# Three visits make someone a regular
-REGULAR_VISITS = 3
-
-# Who runs sessions today; the suggestions start with them
-DEFAULT_LEADERS = ["Milica", "Tijana", "Stefan"]
-
-# The Money income category a paid booking lands in, by the program's kind.
-# Found by name, so renaming it in Money settings falls back to the first
-# income category.
-INCOME_CATEGORY = {ProgramKind.WORKSHOP: "Workshop", ProgramKind.COURSE: "Course"}
-DEFAULT_ACCOUNT = "Cash jar"
+ZERO = Decimal(0)
+CENT = Decimal("0.01")
 
 
 def not_found(what: str) -> HTTPException:
@@ -67,6 +71,18 @@ def not_found(what: str) -> HTTPException:
 
 def conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+def plural(count: int, word: str, many: str | None = None) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {many or word + 's'}"
+
+
+def number(value: Decimal | None) -> float | None:
+    return None if value is None else float(value)
+
+
+def first_of(*values):
+    return next((value for value in values if value is not None), None)
 
 
 # --- Time --------------------------------------------------------------------
@@ -141,18 +157,18 @@ async def get_session(db: AsyncSession, session_id: uuid.UUID) -> ClassSession:
     return found
 
 
-async def get_participant(db: AsyncSession, participant_id: uuid.UUID) -> Participant:
-    participant = await db.get(Participant, participant_id)
-    if participant is None:
-        raise not_found("Participant")
-    return participant
-
-
 async def get_booking(db: AsyncSession, booking_id: uuid.UUID) -> Booking:
     booking = await db.get(Booking, booking_id)
     if booking is None:
         raise not_found("Booking")
     return booking
+
+
+async def get_attendee(db: AsyncSession, attendee_id: uuid.UUID) -> BookingAttendee:
+    attendee = await db.get(BookingAttendee, attendee_id)
+    if attendee is None:
+        raise not_found("Attendee")
+    return attendee
 
 
 async def count_sessions_of(db: AsyncSession, program_id: uuid.UUID) -> int:
@@ -166,22 +182,128 @@ async def count_sessions_of(db: AsyncSession, program_id: uuid.UUID) -> int:
     )
 
 
-async def count_bookings(
-    db: AsyncSession,
-    *,
-    session_id: uuid.UUID | None = None,
-    participant_id: uuid.UUID | None = None,
-) -> int:
-    query = select(func.count()).select_from(Booking)
-    if session_id is not None:
-        query = query.where(Booking.session_id == session_id)
-    if participant_id is not None:
-        query = query.where(Booking.participant_id == participant_id)
-    return await db.scalar(query) or 0
+async def count_bookings(db: AsyncSession, session_id: uuid.UUID) -> int:
+    return (
+        await db.scalar(
+            select(func.count()).select_from(Booking).where(Booking.session_id == session_id)
+        )
+        or 0
+    )
 
 
-def plural(count: int, word: str) -> str:
-    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+async def attendees_of(
+    db: AsyncSession, booking_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[BookingAttendee]]:
+    found: dict[uuid.UUID, list[BookingAttendee]] = defaultdict(list)
+    if not booking_ids:
+        return found
+    for attendee in (
+        await db.execute(
+            select(BookingAttendee)
+            .where(BookingAttendee.booking_id.in_(booking_ids))
+            .order_by(BookingAttendee.created_at)
+        )
+    ).scalars():
+        found[attendee.booking_id].append(attendee)
+    return found
+
+
+# --- Prices ---------------------------------------------------------------------
+
+
+def subtotal(
+    adults: int, children: int, adult_price: Decimal | None, child_price: Decimal | None
+) -> Decimal | None:
+    """Seats × price per seat; a child seat costs the adult price unless it
+    has its own. Null while a seat has no price."""
+    child_price = child_price if child_price is not None else adult_price
+    if (adults and adult_price is None) or (children and child_price is None):
+        return None
+    return adults * (adult_price or ZERO) + children * (child_price or ZERO)
+
+
+def apply_discount(
+    obj, base: Decimal | None, given_total: Decimal | None, lump_sum: bool = False
+) -> None:
+    """Sets `obj.total`: `base` (the subtotal) less its discount — an amount
+    or a percent. A `given_total` below the subtotal becomes the discount
+    ("25 000 instead of 27 000"). A lump sum (no price per seat at all) is
+    the total as given."""
+    if obj.discount_amount is not None and obj.discount_percent is not None:
+        raise unprocessable("A discount is an amount or a percent, not both")
+    if lump_sum:
+        if given_total is not None:
+            obj.total = given_total
+        obj.discount_amount = obj.discount_percent = None
+        return
+    if base is None:
+        obj.total = None
+        return
+    if given_total is not None:
+        if given_total > base:
+            raise unprocessable(
+                "That total is more than the seats cost "
+                f"({payments.amount_text(base, obj.currency)}) — raise the price per seat instead"
+            )
+        obj.discount_amount = base - given_total if given_total < base else None
+        obj.discount_percent = None
+    discount = ZERO
+    if obj.discount_amount is not None:
+        discount = obj.discount_amount
+    elif obj.discount_percent is not None:
+        discount = (base * obj.discount_percent / 100).quantize(CENT)
+    obj.total = max(base - discount, ZERO)
+
+
+def recompute(booking: Booking, given_total: Decimal | None = None) -> None:
+    """The total follows the seats, the prices and the discount. With no price
+    per seat at all, the total is a lump sum and stays as agreed."""
+    no_prices = booking.adult_price is None and booking.child_price is None
+    lump = no_prices and (given_total is not None or booking.total is not None)
+    apply_discount(
+        booking,
+        subtotal(booking.adults, booking.children, booking.adult_price, booking.child_price),
+        given_total,
+        lump_sum=lump,
+    )
+
+
+def check_seats(booking: Booking, attendees: list[BookingAttendee]) -> None:
+    """The seats hold the people named on them: the payer (when one of the
+    seats) and the attendees, adults and children apart."""
+    if booking.status == BookingStatus.CANCELLED:
+        return
+    if booking.adults + booking.children < 1:
+        raise unprocessable("A booking has at least one seat — cancel it instead")
+    if booking.payer_attends and booking.adults < 1:
+        raise unprocessable(
+            "The payer is one of the seats — add an adult seat, or say the payer does not come"
+        )
+    live = [a for a in attendees if a.status != BookingStatus.CANCELLED]
+    adults = sum(1 for a in live if not a.child) + (1 if booking.payer_attends else 0)
+    children = sum(1 for a in live if a.child)
+    if adults > booking.adults:
+        raise unprocessable(
+            f"{plural(adults, 'adult')} named for {plural(booking.adults, 'adult seat')}"
+        )
+    if children > booking.children:
+        raise unprocessable(
+            f"{plural(children, 'child', 'children')} named for "
+            f"{plural(booking.children, 'child seat')}"
+        )
+
+
+def people(booking: Booking, attendees: list[BookingAttendee]) -> dict[BookingStatus, int]:
+    """The seats by what happened: a named attendee's own status, the
+    booking's for everyone else."""
+    if booking.status == BookingStatus.CANCELLED:
+        return {}
+    counts: dict[BookingStatus, int] = defaultdict(int)
+    own = [a for a in attendees if a.status is not None and a.status != BookingStatus.CANCELLED]
+    for attendee in own:
+        counts[attendee.status] += 1
+    counts[booking.status] += max(booking.adults + booking.children - len(own), 0)
+    return counts
 
 
 # --- Sessions -------------------------------------------------------------------
@@ -197,8 +319,9 @@ def effective_capacity(found: ClassSession, program: Program) -> int | None:
 
 
 async def session_reads(db: AsyncSession, sessions: list[ClassSession]) -> list[SessionRead]:
-    """Sessions with their program and their counts: places taken (every
-    booking not cancelled), attended, no-shows, paid, attended but unpaid."""
+    """Sessions with their program, their team and their counts: people
+    (seats of every booking not cancelled), attended, no-shows, bookings,
+    settled, came but not settled."""
     if not sessions:
         return []
     ids = [s.id for s in sessions]
@@ -210,26 +333,27 @@ async def session_reads(db: AsyncSession, sessions: list[ClassSession]) -> list[
             )
         ).scalars()
     }
+    bookings = list(
+        (await db.execute(select(Booking).where(Booking.session_id.in_(ids)))).scalars()
+    )
+    attendees = await attendees_of(db, [b.id for b in bookings])
+    states = await payments.booking_states(db, bookings)
+    teams = await team_service.teams_of(db, ids)
 
     counts: dict[uuid.UUID, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    rows = await db.execute(
-        select(Booking.session_id, Booking.status, Booking.paid, func.count())
-        .where(Booking.session_id.in_(ids))
-        .group_by(Booking.session_id, Booking.status, Booking.paid)
-    )
-    for session_id, booking_status, paid, number in rows:
-        bucket = counts[session_id]
-        booking_status = BookingStatus(booking_status)
-        if booking_status != BookingStatus.CANCELLED:
-            bucket["taken"] += number
-            if paid:
-                bucket["paid"] += number
-        if booking_status == BookingStatus.ATTENDED:
-            bucket["attended"] += number
-            if not paid:
-                bucket["unpaid"] += number
-        if booking_status == BookingStatus.NO_SHOW:
-            bucket["no_show"] += number
+    for booking in bookings:
+        if booking.status == BookingStatus.CANCELLED:
+            continue
+        bucket = counts[booking.session_id]
+        by_status = people(booking, attendees.get(booking.id, []))
+        bucket["taken"] += booking.adults + booking.children
+        bucket["attended"] += by_status.get(BookingStatus.ATTENDED, 0)
+        bucket["no_show"] += by_status.get(BookingStatus.NO_SHOW, 0)
+        bucket["booking_count"] += 1
+        is_settled = payments.settled(states[booking.id])
+        bucket["paid"] += 1 if is_settled else 0
+        if booking.status == BookingStatus.ATTENDED and not is_settled:
+            bucket["unpaid"] += 1
 
     reads = []
     for found in sessions:
@@ -243,19 +367,71 @@ async def session_reads(db: AsyncSession, sessions: list[ClassSession]) -> list[
                 title=found.title,
                 starts_at=local(found.starts_at),
                 ends_at=local(found.ends_at),
+                rescheduled_from=local(found.rescheduled_from) if found.rescheduled_from else None,
                 capacity=found.capacity,
                 effective_capacity=effective_capacity(found, program),
                 led_by=found.led_by,
+                team=teams.get(found.id, []),
                 note=found.note,
                 status=found.status,
-                taken=bucket.get("taken", 0),
-                attended=bucket.get("attended", 0),
-                no_show=bucket.get("no_show", 0),
-                paid=bucket.get("paid", 0),
-                unpaid=bucket.get("unpaid", 0),
+                **{
+                    key: bucket.get(key, 0)
+                    for key in ("taken", "attended", "no_show", "booking_count", "paid", "unpaid")
+                },
             )
         )
     return reads
+
+
+async def session_money(
+    db: AsyncSession, session_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[SessionMoney]]:
+    """Per session and currency: its bookings' payments net of refunds, the
+    expenses spent on it, and the result."""
+    if not session_ids:
+        return {}
+    sums: dict[uuid.UUID, dict[str, dict[str, Decimal]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(Decimal))
+    )
+    rows = await db.execute(
+        select(
+            Booking.session_id, MoneyEntry.currency, MoneyEntry.kind, func.sum(MoneyEntry.amount)
+        )
+        .join(Booking, Booking.id == MoneyEntry.booking_id)
+        .where(Booking.session_id.in_(session_ids))
+        .group_by(Booking.session_id, MoneyEntry.currency, MoneyEntry.kind)
+    )
+    for session_id, currency, kind, total in rows:
+        sign = -1 if EntryKind(kind) == EntryKind.REFUND else 1
+        sums[session_id][currency]["income"] += sign * Decimal(total or 0)
+    rows = await db.execute(
+        select(MoneyEntry.session_id, MoneyEntry.currency, func.sum(MoneyEntry.amount))
+        .where(MoneyEntry.session_id.in_(session_ids), MoneyEntry.kind == EntryKind.EXPENSE)
+        .group_by(MoneyEntry.session_id, MoneyEntry.currency)
+    )
+    for session_id, currency, total in rows:
+        sums[session_id][currency]["costs"] += Decimal(total or 0)
+    return {
+        sid: [
+            SessionMoney(
+                currency=currency,
+                income=float(values["income"]),
+                costs=float(values["costs"]),
+                result=float(values["income"] - values["costs"]),
+            )
+            for currency, values in sorted(by_currency.items(), key=lambda i: i[0] != "RSD")
+        ]
+        for sid, by_currency in sums.items()
+    }
+
+
+async def session_costs(db: AsyncSession, session_id: uuid.UUID) -> list[EntryBrief]:
+    rows = await db.execute(
+        select(MoneyEntry)
+        .where(MoneyEntry.session_id == session_id)
+        .order_by(MoneyEntry.date, MoneyEntry.created_at)
+    )
+    return [EntryBrief.model_validate(entry) for entry in rows.scalars()]
 
 
 async def session_detail(db: AsyncSession, found: ClassSession) -> SessionDetail:
@@ -264,8 +440,14 @@ async def session_detail(db: AsyncSession, found: ClassSession) -> SessionDetail
         (await db.execute(select(Booking).where(Booking.session_id == found.id))).scalars()
     )
     # By name: the roster is read down when taking attendance
-    roster = sorted(await booking_reads(db, bookings), key=lambda b: b.participant_name.lower())
-    return SessionDetail(**read.model_dump(), bookings=roster)
+    roster = sorted(await booking_reads(db, bookings), key=lambda b: b.client_name.lower())
+    money = await session_money(db, [found.id])
+    return SessionDetail(
+        **read.model_dump(),
+        bookings=roster,
+        money=money.get(found.id, []),
+        costs=await session_costs(db, found.id),
+    )
 
 
 async def capacity_warning(db: AsyncSession, found: ClassSession) -> str | None:
@@ -276,9 +458,9 @@ async def capacity_warning(db: AsyncSession, found: ClassSession) -> str | None:
         return None
     taken = (
         await db.scalar(
-            select(func.count())
-            .select_from(Booking)
-            .where(Booking.session_id == found.id, Booking.status != BookingStatus.CANCELLED)
+            select(func.sum(Booking.adults + Booking.children)).where(
+                Booking.session_id == found.id, Booking.status != BookingStatus.CANCELLED
+            )
         )
         or 0
     )
@@ -287,116 +469,23 @@ async def capacity_warning(db: AsyncSession, found: ClassSession) -> str | None:
     return None
 
 
-# --- Participants ------------------------------------------------------------------
-
-
-async def participant_stats(
-    db: AsyncSession, participant_ids: list[uuid.UUID]
-) -> dict[uuid.UUID, ParticipantStats]:
-    """Visits (attended), bookings (not cancelled), no-shows, first and last
-    visit, the next session they are booked on, the programs they came to,
-    what they paid per currency, and whether they are a regular. One query
-    over their bookings; summed here."""
-    stats = {pid: ParticipantStats() for pid in participant_ids}
-    if not participant_ids:
-        return stats
-
-    rows = await db.execute(
-        select(
-            Booking.participant_id,
-            Booking.status,
-            Booking.paid,
-            Booking.price,
-            Booking.currency,
-            ClassSession.starts_at,
-            ClassSession.status,
-            Program.name,
+async def set_start(db: AsyncSession, found: ClassSession, starts_at: dt.datetime) -> None:
+    """Moving a session with people on it keeps where it was first planned;
+    moving it back there forgets it."""
+    old = from_db(found.starts_at)
+    if starts_at == old:
+        return
+    if found.rescheduled_from is not None and from_db(found.rescheduled_from) == starts_at:
+        found.rescheduled_from = None
+    elif found.rescheduled_from is None:
+        live = await db.scalar(
+            select(func.count())
+            .select_from(Booking)
+            .where(Booking.session_id == found.id, Booking.status != BookingStatus.CANCELLED)
         )
-        .join(ClassSession, ClassSession.id == Booking.session_id)
-        .join(Program, Program.id == ClassSession.program_id)
-        .where(Booking.participant_id.in_(participant_ids))
-    )
-
-    now = now_utc()
-    programs: dict[uuid.UUID, list[str]] = defaultdict(list)
-    paid: dict[uuid.UUID, dict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
-
-    for pid, booking_status, is_paid, price, currency, starts_at, session_status, name in rows:
-        s = stats[pid]
-        booking_status = BookingStatus(booking_status)
-        starts_at = from_db(starts_at)
-        if booking_status != BookingStatus.CANCELLED:
-            s.bookings += 1
-        if booking_status == BookingStatus.NO_SHOW:
-            s.no_shows += 1
-        if booking_status == BookingStatus.ATTENDED:
-            s.visits += 1
-            s.first_visit = min(s.first_visit or starts_at, starts_at)
-            s.last_visit = max(s.last_visit or starts_at, starts_at)
-            if name not in programs[pid]:
-                programs[pid].append(name)
-        if (
-            booking_status == BookingStatus.BOOKED
-            and SessionStatus(session_status) == SessionStatus.PLANNED
-            and starts_at >= now
-        ):
-            s.upcoming += 1
-            s.next_session = min(s.next_session or starts_at, starts_at)
-        if is_paid and price is not None and booking_status != BookingStatus.CANCELLED:
-            paid[pid][currency] += Decimal(price)
-
-    for pid, s in stats.items():
-        s.regular = s.visits >= REGULAR_VISITS
-        s.programs = programs.get(pid, [])
-        s.paid = [
-            CurrencyAmount(currency=currency, amount=float(amount))
-            for currency, amount in sorted(paid.get(pid, {}).items(), key=lambda i: i[0] != "RSD")
-        ]
-        for field in ("first_visit", "last_visit", "next_session"):
-            value = getattr(s, field)
-            if value is not None:
-                setattr(s, field, local(value))
-    return stats
-
-
-async def history(db: AsyncSession, participant_id: uuid.UUID) -> list[Visit]:
-    """Every booking of theirs, newest session first."""
-    rows = await db.execute(
-        select(Booking, ClassSession, Program)
-        .join(ClassSession, ClassSession.id == Booking.session_id)
-        .join(Program, Program.id == ClassSession.program_id)
-        .where(Booking.participant_id == participant_id)
-        .order_by(ClassSession.starts_at.desc())
-    )
-    return [
-        Visit(
-            booking_id=booking.id,
-            session_id=found.id,
-            starts_at=local(found.starts_at),
-            program_id=program.id,
-            program_name=program.name,
-            program_color=program.color,
-            title=found.title,
-            session_status=found.status,
-            status=booking.status,
-            price=None if booking.price is None else float(booking.price),
-            currency=booking.currency,
-            paid=booking.paid,
-            money_entry_id=booking.money_entry_id,
-        )
-        for booking, found, program in rows
-    ]
-
-
-def matches(participant: Participant, needle: str) -> bool:
-    """`q` in the name, phone, e-mail, Instagram handle or a tag."""
-    needle = needle.strip().lower()
-    if not needle:
-        return True
-    fields = [participant.name, participant.phone, participant.email, participant.instagram]
-    return any(needle in (value or "").lower() for value in fields) or any(
-        needle in tag for tag in participant.tags or []
-    )
+        if live:
+            found.rescheduled_from = old
+    found.starts_at = starts_at
 
 
 # --- Bookings ------------------------------------------------------------------------
@@ -405,30 +494,96 @@ def matches(participant: Participant, needle: str) -> bool:
 async def booking_reads(db: AsyncSession, bookings: list[Booking]) -> list[BookingRead]:
     if not bookings:
         return []
-    ids = list({b.participant_id for b in bookings})
-    people = {
-        p.id: p
-        for p in (await db.execute(select(Participant).where(Participant.id.in_(ids)))).scalars()
+    ids = [b.id for b in bookings]
+    attendees = await attendees_of(db, ids)
+    people_ids = {b.client_id for b in bookings} | {
+        a.client_id for found in attendees.values() for a in found
     }
-    stats = await participant_stats(db, ids)
-    return [
-        BookingRead(
-            id=b.id,
-            session_id=b.session_id,
-            participant_id=b.participant_id,
-            participant_name=people[b.participant_id].name,
-            participant_visits=stats[b.participant_id].visits,
-            participant_regular=stats[b.participant_id].regular,
-            status=b.status,
-            price=None if b.price is None else float(b.price),
-            currency=b.currency,
-            paid=b.paid,
-            money_entry_id=b.money_entry_id,
-            note=b.note,
-            created_at=b.created_at,
+    clients = {
+        c.id: c
+        for c in (await db.execute(select(Client).where(Client.id.in_(people_ids)))).scalars()
+    }
+    stats = await client_service.stats(db, list({b.client_id for b in bookings}))
+    states = await payments.booking_states(db, bookings)
+    lines = await payments.entries_for(db, "booking", ids)
+    vouchers = await payments.vouchers_on(db, "booking", ids)
+    moves: dict[uuid.UUID, list[BookingMove]] = defaultdict(list)
+    for move in (
+        await db.execute(
+            select(BookingMove)
+            .where(BookingMove.booking_id.in_(ids))
+            .order_by(BookingMove.created_at)
         )
-        for b in bookings
-    ]
+    ).scalars():
+        moves[move.booking_id].append(move)
+
+    reads = []
+    for b in bookings:
+        payer = clients[b.client_id]
+        payment = states[b.id]
+        income = [e for e in lines.get(b.id, []) if e.kind == EntryKind.INCOME]
+        reads.append(
+            BookingRead(
+                id=b.id,
+                session_id=b.session_id,
+                client_id=b.client_id,
+                client_name=payer.name,
+                client_kind=payer.kind,
+                client_visits=stats[b.client_id].visits,
+                client_regular=stats[b.client_id].regular,
+                payer_attends=b.payer_attends,
+                status=b.status,
+                adults=b.adults,
+                children=b.children,
+                seats=b.adults + b.children,
+                cancelled_adults=b.cancelled_adults,
+                cancelled_children=b.cancelled_children,
+                adult_price=number(b.adult_price),
+                child_price=number(b.child_price),
+                discount_amount=number(b.discount_amount),
+                discount_percent=number(b.discount_percent),
+                subtotal=number(subtotal(b.adults, b.children, b.adult_price, b.child_price)),
+                total=number(b.total),
+                currency=b.currency,
+                marked_paid=b.marked_paid,
+                payment=payment,
+                paid=payments.settled(payment),
+                money_entry_id=income[0].id if income else None,
+                payments=[EntryBrief.model_validate(e) for e in lines.get(b.id, [])],
+                vouchers=[
+                    VoucherBrief(id=v.id, code=v.code, value=float(v.value), currency=v.currency)
+                    for v in vouchers.get(b.id, [])
+                ],
+                attendees=[
+                    AttendeeRead(
+                        id=a.id,
+                        client_id=a.client_id,
+                        name=clients[a.client_id].name,
+                        child=a.child,
+                        status=a.status,
+                        effective_status=a.status or b.status,
+                    )
+                    for a in attendees.get(b.id, [])
+                ],
+                moves=[
+                    MoveRead(
+                        id=m.id,
+                        from_session_id=m.from_session_id,
+                        to_session_id=m.to_session_id,
+                        from_starts_at=local(m.from_starts_at),
+                        to_starts_at=local(m.to_starts_at),
+                        moved_at=m.created_at,
+                        note=m.note,
+                    )
+                    for m in moves.get(b.id, [])
+                ],
+                enrollment_id=b.enrollment_id,
+                is_makeup=b.is_makeup,
+                note=b.note,
+                created_at=b.created_at,
+            )
+        )
+    return reads
 
 
 async def booking_read(db: AsyncSession, booking: Booking) -> BookingRead:
@@ -436,142 +591,320 @@ async def booking_read(db: AsyncSession, booking: Booking) -> BookingRead:
     return read
 
 
-async def income_category(db: AsyncSession, kind: ProgramKind) -> MoneyCategory:
-    """Workshop or Course by the program's kind; the first income category
-    when that one is gone or archived."""
-    await money_service.ensure_categories(db)
-    wanted = INCOME_CATEGORY[kind]
-    active = (
-        select(MoneyCategory)
-        .where(MoneyCategory.direction == Direction.INCOME, MoneyCategory.archived.is_(False))
-        .order_by(MoneyCategory.sort_order, MoneyCategory.name)
+async def check_free(db: AsyncSession, session_id: uuid.UUID, client: Client) -> None:
+    taken = await db.scalar(
+        select(Booking.id).where(Booking.session_id == session_id, Booking.client_id == client.id)
     )
-    category = await db.scalar(
-        active.where(func.lower(MoneyCategory.name) == wanted.lower()).limit(1)
-    )
-    category = category or await db.scalar(active.limit(1))
-    if category is None:
-        raise unprocessable("There is no income category in Money to put this payment in")
-    return category
+    if taken:
+        raise conflict(f"{client.name} is already on this session")
 
 
-async def default_account(db: AsyncSession) -> MoneyAccount:
-    """The cash jar — workshops are mostly paid in cash; the first account
-    in use when it is gone or archived."""
-    await money_service.ensure_accounts(db)
-    active = (
-        select(MoneyAccount)
-        .where(MoneyAccount.archived.is_(False))
-        .order_by(MoneyAccount.sort_order, MoneyAccount.name)
-    )
-    account = await db.scalar(
-        active.where(func.lower(MoneyAccount.name) == DEFAULT_ACCOUNT.lower()).limit(1)
-    )
-    account = account or await db.scalar(active.limit(1))
-    if account is None:
-        raise unprocessable("There is no account in Money to put this payment in")
-    return account
+async def add_attendees(
+    db: AsyncSession, booking: Booking, given: list[AttendeeIn]
+) -> list[BookingAttendee]:
+    """Names people on the booking (someone in the book, or a new profile);
+    the seats must hold them."""
+    existing = (await attendees_of(db, [booking.id])).get(booking.id, [])
+    named = {booking.client_id} | {a.client_id for a in existing}
+    added = []
+    for item in given:
+        client = await client_service.resolve(db, item, "someone for this seat")
+        if client.id in named:
+            raise conflict(f"{client.name} is already on this booking")
+        named.add(client.id)
+        attendee = BookingAttendee(
+            booking_id=booking.id, client_id=client.id, child=item.child, status=item.status
+        )
+        added.append(attendee)
+    check_seats(booking, [*existing, *added])
+    db.add_all(added)
+    await db.flush()
+    return added
 
 
-def money_note(program: Program, found: ClassSession) -> str:
-    """ "Studio · Wheel throwing · Thu 10 Dec 18:00" — where the line came from."""
-    at = local(found.starts_at)
-    name = found.title or program.name
-    return f"Studio · {name} · {at:%a} {at.day} {at:%b %H:%M}"
+async def create_booking(
+    db: AsyncSession, found: ClassSession, payload: BookingCreate, user_id: uuid.UUID | None
+) -> tuple[Booking, MoneyEntry | None, str | None]:
+    """One request for the common flow: "Jovana came with 3 friends, paid
+    20 000" — the payer, the seats, the price, the names, the payment, the
+    vouchers. Returns the booking, the Money line written, and a warning."""
+    if found.status == SessionStatus.CANCELLED:
+        raise unprocessable("This session is cancelled")
+    program = await get_program(db, found.program_id)
+    payer = await client_service.resolve(db, payload, "who books (and pays)")
+    await check_free(db, found.id, payer)
+
+    adults = payload.adults
+    if adults is None:
+        adults = 0 if payload.payer_attends is False and payload.children else 1
+    payer_attends = payload.payer_attends if payload.payer_attends is not None else adults > 0
+
+    # A total with no price per seat (in the request or the program) is the
+    # agreed sum for all of it; with seat prices it is a discount on them
+    seat_price = first_of(payload.adult_price, payload.child_price, program.price)
+    lump_sum = payload.total is not None and seat_price is None
+    booking = Booking(
+        session_id=found.id,
+        client_id=payer.id,
+        payer_attends=payer_attends,
+        status=payload.status,
+        adults=adults,
+        children=payload.children,
+        adult_price=None if lump_sum else first_of(payload.adult_price, program.price),
+        child_price=None if lump_sum else first_of(payload.child_price, program.child_price),
+        discount_amount=payload.discount_amount,
+        discount_percent=payload.discount_percent,
+        currency=payload.currency or program.currency,
+        note=payload.note,
+        marked_paid=False,
+        cancelled_adults=0,
+        cancelled_children=0,
+        is_makeup=False,
+    )
+    recompute(booking, payload.total)
+    check_seats(booking, [])
+    db.add(booking)
+    await db.flush()
+    await add_attendees(db, booking, payload.attendees)
+
+    warnings = [await capacity_warning(db, found)]
+    for voucher_id in payload.voucher_ids:
+        voucher = await voucher_service.get_voucher(db, voucher_id)
+        warnings.append(await voucher_service.redeem(db, voucher, booking=booking))
+
+    entry = None
+    if payload.payment is not None:
+        entry = await payments.record_payment(
+            db, await payments.target(db, booking_id=booking.id), payload.payment, user_id
+        )
+    return booking, entry, "; ".join(w for w in warnings if w) or None
+
+
+async def update_booking(db: AsyncSession, booking: Booking, updates: dict) -> None:
+    """Seats, prices, discount, status, note; the total follows. A booking's
+    currency stays while money hangs off it."""
+    changes_currency = "currency" in updates and updates["currency"] != booking.currency
+    if changes_currency and await payments.lines_of(db, "booking", booking.id):
+        raise unprocessable("Money was paid in this currency — the currency stays")
+    given_total = updates.pop("total", None)
+    if updates.get("discount_amount") is not None:
+        booking.discount_percent = None
+    if updates.get("discount_percent") is not None:
+        booking.discount_amount = None
+    for field, value in updates.items():
+        setattr(booking, field, value)
+    if booking.payer_attends and booking.adults == 0 and "payer_attends" not in updates:
+        booking.payer_attends = False
+    recompute(booking, given_total)
+    attendees = (await attendees_of(db, [booking.id])).get(booking.id, [])
+    check_seats(booking, attendees)
+    await db.flush()
+
+
+async def move_booking(
+    db: AsyncSession, booking: Booking, to: ClassSession, note: str | None
+) -> str | None:
+    """To another session — "moved from 12 Oct to 9 Nov". The history keeps
+    where it was; its money stays in the month it was paid."""
+    if to.id == booking.session_id:
+        raise unprocessable("That is the session it is on")
+    if to.status == SessionStatus.CANCELLED:
+        raise unprocessable("That session is cancelled")
+    if booking.status == BookingStatus.CANCELLED:
+        raise unprocessable("This booking is cancelled")
+    if booking.status in (BookingStatus.ATTENDED, BookingStatus.NO_SHOW):
+        raise unprocessable("This booking already happened — it cannot move")
+    here = await get_session(db, booking.session_id)
+    program = await get_program(db, here.program_id)
+    there = await get_program(db, to.program_id)
+    if booking.enrollment_id is not None and there.id != program.id:
+        raise unprocessable(f"A class of {program.name} moves to another {program.name} session")
+    if there.kind != program.kind:
+        raise unprocessable(f"A {program.kind.value} booking moves to another {program.kind.value}")
+    payer = await client_service.get_client(db, booking.client_id)
+    await check_free(db, to.id, payer)
+
+    db.add(
+        BookingMove(
+            booking_id=booking.id,
+            from_session_id=here.id,
+            to_session_id=to.id,
+            from_starts_at=from_db(here.starts_at),
+            to_starts_at=from_db(to.starts_at),
+            note=note,
+        )
+    )
+    booking.session_id = to.id
+    if booking.enrollment_id is not None:
+        booking.is_makeup = True
+    await db.flush()
+    return await capacity_warning(db, to)
+
+
+async def cancel(
+    db: AsyncSession, booking: Booking, payload: BookingCancel, user_id: uuid.UUID | None
+) -> MoneyEntry | None:
+    """Part of a group cannot come ("7 booked, one couldn't come, we refunded
+    her 4 000"): the seats go to cancelled, named attendees are marked
+    cancelled, the total follows, and the refund is a line of its own. With
+    nothing named — or every seat named — the whole booking is cancelled."""
+    if booking.status == BookingStatus.CANCELLED:
+        raise unprocessable("This booking is already cancelled")
+    found = None
+    if payload.refund is not None:
+        # Checked before anything changes; a class of a block is refunded on the block
+        found = await payments.target(db, booking_id=booking.id)
+        paid = (await payments.target_state(db, found)).paid
+        if float(payload.refund.amount) > paid:
+            raise unprocessable(
+                f"{payments.amount_text(Decimal(str(paid)), booking.currency)} was paid for "
+                "this booking — at most that can go back"
+            )
+    attendees = (await attendees_of(db, [booking.id])).get(booking.id, [])
+    by_id = {a.id: a for a in attendees}
+    named = []
+    for attendee_id in payload.attendee_ids:
+        if attendee_id not in by_id:
+            raise unprocessable("That person is not on this booking")
+        named.append(by_id[attendee_id])
+
+    adults, children = payload.adults, payload.children
+    if named and not adults and not children:
+        adults = sum(1 for a in named if not a.child)
+        children = sum(1 for a in named if a.child)
+    if adults > booking.adults or children > booking.children:
+        raise unprocessable(
+            f"The booking has {plural(booking.adults, 'adult seat')} and "
+            f"{plural(booking.children, 'child seat')}"
+        )
+
+    if (not adults and not children) or (adults == booking.adults and children == booking.children):
+        booking.status = BookingStatus.CANCELLED
+    else:
+        booking.adults -= adults
+        booking.children -= children
+        booking.cancelled_adults += adults
+        booking.cancelled_children += children
+        for attendee in named:
+            attendee.status = BookingStatus.CANCELLED
+        if booking.payer_attends and booking.adults == 0:
+            booking.payer_attends = False
+        if booking.adult_price is not None or booking.child_price is not None:
+            recompute(booking)
+        check_seats(booking, attendees)
+    if payload.note:
+        booking.note = f"{booking.note}\n{payload.note}" if booking.note else payload.note
+    await db.flush()
+
+    if payload.refund is None:
+        return None
+    return await payments.record_refund(db, found, payload.refund, user_id)
+
+
+async def refund(
+    db: AsyncSession, booking: Booking, payload: RefundIn, user_id: uuid.UUID | None
+) -> MoneyEntry:
+    return await payments.record_refund(
+        db, await payments.target(db, booking_id=booking.id), payload, user_id
+    )
+
+
+# --- The first version's "mark paid" ---------------------------------------------------
 
 
 async def pay(
-    db: AsyncSession, booking: Booking, payload: BookingPay, user: User
+    db: AsyncSession, booking: Booking, payload: BookingPay, user_id: uuid.UUID | None
 ) -> MoneyEntry | None:
-    """Marks a booking paid and, unless told not to, writes the income line
-    in Money: the booking's price (or the amount given) in its currency,
-    category Workshop or Course by the program's kind, the cash jar unless
-    another account is named, dated on the session's day, the participant as
-    the counterparty. The line follows Money's own rules."""
-    if booking.paid:
-        raise conflict("Already marked paid")
+    """Marks a booking paid: writes the income line for what is due (or the
+    amount given), dated on the session's day unless another, into the cash
+    jar unless another account. `record=False` marks it settled with no
+    line."""
     if booking.status == BookingStatus.CANCELLED:
         raise unprocessable("This booking is cancelled")
-
-    found = await get_session(db, booking.session_id)
-    program = await get_program(db, found.program_id)
-    participant = await get_participant(db, booking.participant_id)
-
-    amount = payload.amount if payload.amount is not None else booking.price
-    if payload.record:
-        if not amount:
-            raise unprocessable(
-                f"Set a price for {participant.name} first — or give the amount paid"
-            )
-        account = (
-            await money_service.get_account(db, payload.account_id)
-            if payload.account_id is not None
-            else await default_account(db)
-        )
-        category = await income_category(db, program.kind)
-        entry = MoneyEntry(
-            date=payload.date or local(found.starts_at).date(),
-            kind=EntryKind.INCOME,
-            amount=amount,
-            currency=booking.currency,
-            account_id=account.id,
-            category_id=category.id,
-            counterparty=participant.name,
-            note=money_note(program, found),
-            created_by_id=user.id,
-        )
-        await money_service.apply_rules(
-            db,
-            entry,
-            {"date", "kind", "amount", "currency", "account_id", "category_id"},
-            creating=True,
-        )
-        db.add(entry)
+    if booking.enrollment_id is not None:
+        raise unprocessable("This class is paid with its course block")
+    found = await payments.target(db, booking_id=booking.id)
+    current = await payments.target_state(db, found)
+    if payments.settled(current):
+        raise conflict("Already marked paid")
+    if not payload.record:
+        booking.marked_paid = True
         await db.flush()
-        booking.money_entry_id = entry.id
-    else:
-        entry = None
-
-    if booking.price is None and amount:
-        booking.price = amount
-    booking.paid = True
-    await db.flush()
-    return entry
+        return None
+    if not payload.amount and (current.due is None or current.due <= 0):
+        payer = await client_service.get_client(db, booking.client_id)
+        raise unprocessable(f"Set a price for {payer.name} first — or give the amount paid")
+    session = await get_session(db, booking.session_id)
+    return await payments.record_payment(
+        db,
+        found,
+        PaymentIn(amount=payload.amount or None, account_id=payload.account_id, date=payload.date),
+        user_id,
+        default_date=local(session.starts_at).date(),
+    )
 
 
 async def unpay(db: AsyncSession, booking: Booking) -> str | None:
-    """Unmarks a payment. The Money line it wrote goes with it — the toggle
-    is how a wrong tap is undone, and a line left behind would be counted
-    again the next time it is marked paid. Says so in the message."""
-    if not booking.paid:
+    """Unmarks a payment: the income lines written for it go with it (the
+    toggle is how a wrong tap is undone). Refused once money went back —
+    a refund is history, not a wrong tap."""
+    lines = (await payments.entries_for(db, "booking", [booking.id])).get(booking.id, [])
+    if any(line.kind == EntryKind.REFUND for line in lines):
+        raise conflict("Money was refunded on this booking — delete the lines in Money instead")
+    if not lines and not booking.marked_paid:
         raise conflict("Not marked paid")
+    booking.marked_paid = False
     message = None
-    if booking.money_entry_id is not None:
-        entry = await db.get(MoneyEntry, booking.money_entry_id)
-        if entry is not None:
-            message = (
-                f"Its Money line ({entry.amount:,.0f} {entry.currency}, "
-                f"{entry.date.day} {entry.date:%b}) was deleted with it"
-            )
-            await db.delete(entry)
-    booking.money_entry_id = None
-    booking.paid = False
+    if len(lines) == 1:
+        line = lines[0]
+        message = (
+            f"Its Money line ({payments.amount_text(line.amount, line.currency)}, "
+            f"{line.date.day} {line.date:%b}) was deleted with it"
+        )
+    elif lines:
+        message = f"Its {len(lines)} Money lines were deleted with it"
+    for line in lines:
+        await db.delete(line)
     await db.flush()
     return message
 
 
 async def leaders(db: AsyncSession) -> list[str]:
-    """Milica, Tijana, Stefan, then anyone else typed before, most used first."""
+    """The team, then anyone else typed in "led by" before, most used first."""
+    names = [m.name for m in await team_service.members(db, include_inactive=False)] or list(
+        DEFAULT_TEAM
+    )
     rows = await db.execute(
         select(ClassSession.led_by, func.count())
         .where(ClassSession.led_by.is_not(None))
         .group_by(ClassSession.led_by)
         .order_by(func.count().desc())
     )
-    names = list(DEFAULT_LEADERS)
     seen = {name.lower() for name in names}
     for name, _ in rows:
         if name.lower() not in seen:
             seen.add(name.lower())
             names.append(name)
     return names
+
+
+async def new_session(
+    db: AsyncSession, program: Program, team_ids: list[uuid.UUID] | None = None, **fields
+) -> ClassSession:
+    """A session of the program: the end is the start plus the length given
+    (or the program's) unless given; who ran it is the team named."""
+    if program.archived:
+        raise unprocessable(f"{program.name} is archived")
+    starts_at = from_wire(fields.pop("starts_at"))
+    ends_at = fields.pop("ends_at", None)
+    duration = fields.pop("duration_minutes", None) or program.duration_minutes
+    ends_at = (
+        from_wire(ends_at) if ends_at is not None else starts_at + dt.timedelta(minutes=duration)
+    )
+    check_times(starts_at, ends_at)
+    found = ClassSession(program_id=program.id, starts_at=starts_at, ends_at=ends_at, **fields)
+    db.add(found)
+    await db.flush()
+    if team_ids:
+        await team_service.set_session_team(db, found.id, team_ids)
+    return found
