@@ -21,10 +21,14 @@ CREATE ROLE studio3tacke LOGIN PASSWORD :'app_password';
 -- Postgres 16+ only lets you hand a database to a role you are a member of.
 GRANT studio3tacke TO CURRENT_USER;
 
--- The owner of the database also owns its `public` schema (pg_database_owner),
--- so Alembic can create tables without any further grants.
 CREATE DATABASE studio3tacke OWNER studio3tacke;
 
 -- Only its own login connects to it (the admin still can, as admin).
 REVOKE CONNECT ON DATABASE studio3tacke FROM PUBLIC;
 GRANT CONNECT ON DATABASE studio3tacke TO studio3tacke;
+
+-- On Azure the new database's `public` schema belongs to azure_pg_admin, not
+-- to the database owner as in stock Postgres 15+, so Alembic got "permission
+-- denied for schema public" (2026-12-03). Hand the schema over explicitly.
+\connect studio3tacke
+ALTER SCHEMA public OWNER TO studio3tacke;
